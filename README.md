@@ -1,16 +1,19 @@
 # Glean
 
-Glean 是面向研究者的领域论文追踪工作台。重构要让研究者在同一处跟进新作、回溯旧文、组合筛选条件，并核对不同出处的书目信息。遇到一篇本应出现的论文，读者应能查出它漏在了哪里。
+Glean 是面向研究者的领域论文全量走查与持续追踪工作台。重构聚焦同一领域下的全量覆盖与长期追踪：并行推进重点载体整卷走查与多源宽口检索、跨源核对书目与版本关联、通过分级模型与带建议的人工裁决完成高性价比纳排打标，并提供跨领域通用的双层多维组合筛选；未登录即可浏览与本地保存个人阅读记录，登录后同步至账号。遇到一篇本应出现的论文，读者和维护者应能查出它漏在哪个环节。
 
-本分支是重构起点，目前只包含文档。
+本分支目前已完成重构需求与架构规划，包含以下核心文档：
 
-- [核心需求与验收场景](docs/core-requirements.md)说明研究者怎样追踪一个领域，以及如何用具体论文检验结果。
-- [重构路线图](docs/roadmap.md)列出首轮要交付的功能，以及哪些后续工作取决于实际发现的漏项。
+- [核心需求与验收场景](docs/core-requirements.md)：以 `LLM / Agent 知识工程` 为首轮主领域，说明研究者如何全量追踪一个领域、如何筛选与跨源核对，以及如何用参照书目核验找回率与分类一致性。
+- [架构、走查漏斗与数据模型](docs/architecture.md)：说明 Go + PostgreSQL 16 + React/TypeScript 技术选型、多源采集与四步判读流水线、核心数据表与 GIN 索引、双层筛选引擎配置结构以及后续体验升级预留。
+- [重构路线图与体验规划](docs/roadmap.md)：列出首轮 P0 的递进交付模块，以及 P1 的多学科扩展、引文补漏和交互升级方向。
 
-## 重构时要接续的旧数据
+## 历史数据与参照检验集
 
-旧版 Git 仓库保存了三个主题共 39,495 条论文与主题的关联。同一篇论文可以属于多个主题。历史书目按主题保留了原始条目编号。核对这批数据时可查阅[书目分片与清单](https://github.com/TeamSillyBees/glean/tree/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/data/baselines)和[旧版导入说明](https://github.com/TeamSillyBees/glean/blob/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/docs/guides/baseline.md)。
+本次重构从零设计干净的 PostgreSQL 表结构、多源抽取、分级纳排与筛选引擎，不背负旧版线上数据库的表结构兼容限制。
 
-已分享的论文链接、后续采集的来源记录、用户的阅读状态、各主题的审核决定和人工书目纠错也要接续。迁移时需在旧数据库的副本中核对论文 ID 和这些记录。表结构和保存规则见[旧版数据库迁移](https://github.com/TeamSillyBees/glean/tree/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/db/migrations)和[旧版管理说明](https://github.com/TeamSillyBees/glean/blob/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/docs/guides/management.md)。
+清理前的完整代码、数据分片与旧版说明保存在[提交 `8ddb861`](https://github.com/TeamSillyBees/glean/tree/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c)，其中保留了三个历史主题共 39,495 条主题成员记录（`biomed-ai`、`llm-agent`、`biomed-worldmodel`）。
 
-清理前的完整代码、数据文件和文档保存在[提交 `8ddb861`](https://github.com/TeamSillyBees/glean/tree/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c)。本地也可用 `git show 8ddb861:docs/guides/baseline.md` 查阅当时的导入说明。
+- 首轮验证直接以旧主题中的 **`LLM / Agent 知识工程`（`llm-agent`）** 为主领域：其 4,059 条历史记录集中在 2025–2026 年（2025 年 1,904 条、2026 年 2,151 条、2024 年 4 条），包含 3,738 个 DOI 与 89 个 arXiv ID，此前已由强模型逐篇审定，准确率较高。
+- 这 4,059 条记录在新系统中作为首套**独立参照书目**，在网页查漏面板中同时核对两项指标：① 新采集流程的**发现找回率**与逐篇漏项归因；② 新四步分级漏斗与历史强模型结论的**纳排分类一致率**。
+- 系统另提供可选的历史记录导入工具，方便按需将旧书目灌入新库浏览。核对原始分片与字段结构可查阅[书目分片与清单](https://github.com/TeamSillyBees/glean/tree/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/data/baselines)和[旧版导入说明](https://github.com/TeamSillyBees/glean/blob/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/docs/guides/baseline.md)，本地也可用 `git show 8ddb861:docs/guides/baseline.md` 查看。
