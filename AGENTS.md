@@ -1,63 +1,18 @@
 # AGENTS.md
 
-本文件适用于整个模板项目。用户在对话中的具体要求优先。
+本文件适用于 Glean 重构。用户在对话中的具体要求优先。默认用简单中文说明结果，用户需要时再展开。
 
-## 开发流程
+## 开发与验证
 
-1. 修改前阅读 README、相关源码、配置和测试，检查工作区状态，保护已有改动。
-2. 使用 rg 定位真实入口，按已有模式做聚焦修改；文档与代码不一致时同步修正文档。
-3. 修改 Go 文件后运行 gofmt，运行相关测试；影响基础能力、装配、数据库或项目工具时执行完整验证。
-4. 完成后简要说明变更、验证结果和未验证事项。
+- 修改前检查工作区，保护已有改动。产品行为与完成条件见[核心需求](docs/core-requirements.md)，首轮范围见[路线图](docs/roadmap.md)。
+- 本分支从文档开始。修改文档时核对引用和链接。增加实现后，按实际入口验证本次变更对应的研究者操作，并同步更新说明。
+- 沿用旧版 Go、数据库、认证或采集组件时，先查对应的代码组织、数据约束、安全和测试要求。修改 Go 文件后运行 `gofmt` 和相关测试，基础能力、装配、数据库或项目工具变更需执行完整验证。[重构前的开发约定](https://github.com/TeamSillyBees/glean/blob/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/AGENTS.md)
+- 保留本地凭据。密码、令牌、验证码、会话值、访问密钥和带密码的数据库连接串须从日志中排除。涉及历史数据迁移时，先查阅[旧数据与表结构](README.md#重构时要接续的旧数据)。
 
-```powershell
-go test ./... -count=1
-go vet ./...
-go build -o ./tmp/server.exe ./cmd/server
-```
+## 前端与项目技能
 
-## 代码组织
-
-- 项目是单一 Go module，业务与基础能力均在当前仓库维护。
-- `internal/platform` 承载基础能力，不反向依赖 boot、业务模块或项目生成的 Ent。
-- `internal/boot` 负责配置、装配和生命周期；依赖通过构造函数传入。依赖解析集中在 boot 和各模块 providers.go。
-- `internal/modules/<module>` 使用 flat package：handler、dto、service、routes 和 providers 按职责分文件。Service 需要数据库时直接使用 Ent Client；跨模块协作由调用方定义小接口。
-- Handler 负责 HTTP 适配，DTO 位于 dto 文件；Huma 包装类型使用私有 request/response，JSON 输出使用 VO。按用例复用已有 Body/Query，避免机械增加转换层。
-- 导出声明使用以标识符开头的中文注释；复杂逻辑、测试 fake 和关键断言解释意图。
-- 基础能力在启动时通过 `Register(injector, cfg)` 显式装配；service/handler 不持有 injector。
-- 业务错误集中在 `internal/modules/bizerrors`，其他业务模块通过该门面创建错误。
-
-## 数据和运行约束
-
-- 业务 ID 统一使用 `internal/platform/idgen.ID`，JSON/OpenAPI 表示为字符串；每个运行实例显式配置唯一的 Snowflake node。
-- Ent schema 使用本地 entx 字段和索引助手，Ent Client 注册审计和物理删除保护 Hook。版本字段助手只提供字段，不代表自动乐观锁。
-- 生成代码随仓库提交；修改 schema 或生成入口后运行 `go generate ./internal/data`，检查生成结果并同步迁移。
-- 迁移禁用物理外键和数据库级联，保留 `migrate.WithForeignKeys(false)`。逻辑关联写入在同一事务内检查有效父记录并加 FOR SHARE，父记录删除或相关状态更新加 FOR UPDATE 并显式处理子关系。
-- 逻辑外键列有索引覆盖，非唯一索引避免被其他索引的最左前缀完全覆盖。
-- Redis 操作复用本地 redisx；批量清理使用 SCAN/UNLINK。任务业务通过 task 接口，Asynq 只出现在 asynqadapter；外部副作用由业务保证幂等。
-- 文件业务使用 storage 接口；云 SDK 留在 provider。HTTP Client 由启动层统一装配，业务依赖 Executor。
-- Worker/Scheduler 按配置接入生命周期，禁用时不解析；应用关闭预算不小于 Worker 关闭预算。
-
-## 安全和配置
-
-- 所有 /api/ 路由登记 RouteSecurity：公开、登录可用、权限访问分别显式声明，缺失登记时 fail-closed。权限唯一来源为数据库角色、权限资源和授权关系。
-- access JWT 只包含用户、会话与会话版本等声明，请求时解析当前有效身份；全部退出、改密和禁用账号递增会话版本。
-- 登录使用 LoginGuard。共享环境必须启用 Redis 认证状态和登录防护；内存实现仅允许 dev/local/test 显式启用。
-- 运行环境使用 APP_ENV，其他环境变量默认使用 INITRA_ 前缀。配置具备默认值、环境覆盖、严格校验和脱敏输出。
-- 共享环境使用 PostgreSQL verify-full、明确 CORS 白名单，并关闭匿名 API 文档。
-- 密码、token、验证码、session value、Authorization、访问密钥和带密码 DSN 不进入日志。
-- setup 只准备本地文件，迁移和 seed 显式执行；现有本地凭据应保留。
-
-## 测试
-
-修改业务模块应补充与风险匹配的覆盖；数据库操作优先用 sqlmock 验证 SQL、事务和参数。保留架构边界与迁移约束测试。需要真实 PostgreSQL 验证时设置 INITRA_TEST_DATABASE_URL，测试在独立事务 schema 中运行并回滚。
-
-## 项目技能与前端工作
-
-- 项目技能保存在 `.agents/skills/`，随仓库维护；安装和更新均写入当前仓库，不写入用户目录。来源与安装版本见 [.agents/skills/README.md](.agents/skills/README.md)。
-- 新建或调整界面的视觉设计时使用 [frontend-design](.agents/skills/frontend-design/SKILL.md)；界面评审、布局、响应式、无障碍和交互改进使用 [impeccable](.agents/skills/impeccable/SKILL.md) 的对应指导；按钮、表单、提示、错误和空状态文案使用 [ux-writing](.agents/skills/ux-writing/SKILL.md)。按任务加载相关部分，不为安装或后端任务执行界面设计流程。
-- 前端工作先沿用 [web/PRODUCT.md](web/PRODUCT.md)、[web/DESIGN.md](web/DESIGN.md) 和 [web/COMPONENTS.md](web/COMPONENTS.md) 已确定的产品事实、视觉规范和组件归属。工作台以检索与操作为主，论文详情以阅读为主；未经任务要求，不把日常调整扩展为整体改版，也不重复生成已有设计文档。
-- 界面文案中文优先，动作名称与实际结果一致；错误说明发生了什么和可执行的下一步。英文词数、阅读等级和示例仅作参考，不机械套用到中文，也不编造产品能力、数据或用户研究结果。
-- 第三方技能的通用建议服从用户要求和本文件；引擎下载、hook、遥测、全局安装和额外代理不因技能已安装而默认启用。安装本身不代表已执行这些功能。
+- 工作台以检索与操作为主，论文详情以阅读为主。界面中文优先，保留论文原题和出处原文。桌面与手机均要能筛选和阅读，保留键盘操作与返回焦点。接续旧界面时查阅[产品事实](https://github.com/TeamSillyBees/glean/blob/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/web/PRODUCT.md)、[视觉规范](https://github.com/TeamSillyBees/glean/blob/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/web/DESIGN.md)和[组件来源](https://github.com/TeamSillyBees/glean/blob/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/web/COMPONENTS.md)。
+- 视觉设计使用 `frontend-design`，界面交互、响应式和无障碍工作使用 `impeccable`，界面文案使用 `ux-writing`。项目技能按任务需要安装和更新在仓库的 `.agents/skills/` 下。引擎下载、hook、遥测、全局安装和额外代理均需有独立的任务依据。[旧版技能来源与版本](https://github.com/TeamSillyBees/glean/blob/8ddb86164e7f84bd9b263245f7d3b15e51a6ad4c/.agents/skills/README.md)
 
 ## 表达与结论
 
