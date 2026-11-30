@@ -1,0 +1,7 @@
+/glean
+/glean.exe
+/.env
+/.env.*
+
+/web/dist/
+/web/node_modules/

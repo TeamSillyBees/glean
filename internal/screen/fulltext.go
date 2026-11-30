@@ -1,0 +1,218 @@
+package screen
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+)
+
+var ErrNoText = errors.New("公开正文不可用")
+var textClient = &http.Client{
+	Timeout: 90 * time.Second,
+	Transport: &http.Transport{
+		DialContext:           publicDial,
+		TLSHandshakeTimeout:   12 * time.Second,
+		ResponseHeaderTimeout: 22 * time.Second,
+	},
+	CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) > 4 || !validTextURL(r.URL) {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	},
+}
+
+func validTextURL(u *url.URL) bool {
+	return u != nil && u.User == nil && u.Scheme == "https" && (u.Port() == "" || u.Port() == "443") && u.Hostname() != ""
+}
+func publicDial(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, ErrNoText
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	d := net.Dialer{Timeout: 10 * time.Second}
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) || netip.MustParsePrefix("2002::/16").Contains(ip) || netip.MustParsePrefix("64:ff9b::/96").Contains(ip) {
+			continue
+		}
+		conn, e := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if e == nil {
+			return conn, nil
+		}
+		err = e
+	}
+	if err == nil {
+		err = ErrNoText
+	}
+	return nil, err
+}
+func retrieve(ctx context.Context, link string) ([]byte, error) {
+	u, err := url.Parse(link)
+	if err != nil || !validTextURL(u) {
+		return nil, ErrNoText
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", link, nil)
+	if err != nil {
+		return nil, ErrNoText
+	}
+	req.Header.Set("User-Agent", "Glean/0.1 (+https://github.com/TeamSillyBees/glean)")
+	res, err := textClient.Do(req)
+	if err != nil {
+		return nil, errors.New("公开正文连接中断")
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 429 || res.StatusCode >= 500 {
+		return nil, errors.New("公开正文服务暂不可用")
+	}
+	if res.StatusCode != 200 {
+		return nil, ErrNoText
+	}
+	const limit = 18 << 20
+	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return nil, errors.New("公开正文传输中断")
+	}
+	if len(data) > limit {
+		return nil, ErrNoText
+	}
+	return data, nil
+}
+func articleText(ctx context.Context, b []byte) string {
+	var out string
+	if bytes.HasPrefix(b, []byte("%PDF-")) {
+		extract, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(extract, "pdftotext", "-f", "1", "-l", "16", "-enc", "UTF-8", "-", "-")
+		if cmd.Err != nil {
+			python := "python3"
+			if _, e := exec.LookPath(python); e != nil || runtime.GOOS == "windows" {
+				python = "python"
+			}
+			const extractPDF = "from io import BytesIO\nfrom sys import stdin,stdout\nfrom pypdf import PdfReader\ndoc=PdfReader(BytesIO(stdin.buffer.read()))\nfor page in doc.pages[:16]:\n stdout.buffer.write(((page.extract_text() or '')[:60000]+'\\n').encode('utf-8'))"
+			cmd = exec.CommandContext(extract, python, "-I", "-c", extractPDF)
+		}
+		cmd.Stdin = bytes.NewReader(b)
+		v, err := cmd.Output()
+		if err != nil {
+			return ""
+		}
+		out = string(v)
+	} else {
+		dec := xml.NewDecoder(bytes.NewReader(b))
+		dec.Strict = false
+		dec.Entity = xml.HTMLEntity
+		dec.AutoClose = xml.HTMLAutoClose
+		var text strings.Builder
+		depth := 0
+		for {
+			t, err := dec.Token()
+			if err != nil {
+				break
+			}
+			switch v := t.(type) {
+			case xml.StartElement:
+				if v.Name.Local == "article" {
+					depth++
+				}
+				if v.Name.Local == "script" || v.Name.Local == "style" || v.Name.Local == "nav" {
+					_ = dec.Skip()
+				}
+			case xml.EndElement:
+				if v.Name.Local == "article" {
+					depth--
+				}
+			case xml.CharData:
+				if depth > 0 {
+					text.Write(v)
+					text.WriteByte(' ')
+				}
+			}
+		}
+		out = text.String()
+	}
+	out = strings.Join(strings.Fields(out), " ")
+	if len([]rune(out)) < 160 {
+		return ""
+	}
+	lower := strings.ToLower(out)
+	for _, word := range []string{"materials and methods", "methodology", "methods", "experiments", "approach"} {
+		if i := strings.Index(lower, word); i >= 0 && i < len(out) {
+			out = out[i:]
+			break
+		}
+	}
+	runes := []rune(out)
+	return string(runes[:min(len(runes), 12000)])
+}
+func OpenText(ctx context.Context, w Work) (string, error) {
+	// Leave time in the screening lease for the model call after checking alternate copies.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	var links []string
+	if id := w.IDs["pmcid"]; id != "" {
+		links = append(links, "https://www.ebi.ac.uk/europepmc/webservices/rest/"+url.PathEscape(id)+"/fullTextXML")
+	}
+	if id := w.IDs["arxiv"]; id != "" {
+		links = append(links, "https://arxiv.org/html/"+url.PathEscape(id), "https://arxiv.org/pdf/"+url.PathEscape(id))
+	}
+	if id := w.IDs["acl"]; id != "" {
+		links = append(links, "https://aclanthology.org/"+url.PathEscape(id)+".pdf")
+	}
+	if w.Fields.OpenURL != "" {
+		links = append(links, w.Fields.OpenURL)
+	}
+	var temporary error
+	try := func(link string) string {
+		b, e := retrieve(ctx, link)
+		if e != nil {
+			if !errors.Is(e, ErrNoText) {
+				temporary = e
+			}
+			return ""
+		}
+		return articleText(ctx, b)
+	}
+	for _, link := range links {
+		if text := try(link); text != "" {
+			return text, nil
+		}
+	}
+	if doi, email := w.IDs["doi"], os.Getenv("GLEAN_CONTACT_EMAIL"); doi != "" && email != "" {
+		b, e := retrieve(ctx, "https://api.unpaywall.org/v2/"+url.PathEscape(doi)+"?email="+url.QueryEscape(email))
+		if e == nil {
+			var r struct {
+				Best *struct {
+					PDF string `json:"url_for_pdf"`
+				} `json:"best_oa_location"`
+			}
+			if json.Unmarshal(b, &r) == nil && r.Best != nil && r.Best.PDF != "" {
+				if t := try(r.Best.PDF); t != "" {
+					return t, nil
+				}
+			}
+		} else if !errors.Is(e, ErrNoText) {
+			temporary = e
+		}
+	}
+	if temporary != nil {
+		return "", temporary
+	}
+	return "", ErrNoText
+}

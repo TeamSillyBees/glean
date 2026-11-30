@@ -1,0 +1,53 @@
+package boot
+
+import (
+	"errors"
+	"github.com/teamsillybees/glean/internal/store"
+	"net/http"
+)
+
+func references(mux *http.ServeMux, s *store.Store) {
+	mux.HandleFunc("GET /api/references", access(s, "maintainer", func(w http.ResponseWriter, r *http.Request, _ store.User) {
+		v, e := s.Sets(r.Context())
+		respond(w, v, e)
+	}))
+	mux.HandleFunc("POST /api/references/historical", access(s, "maintainer", func(w http.ResponseWriter, r *http.Request, _ store.User) {
+		v, e := s.LoadHistorical(r.Context())
+		if errors.Is(e, store.ErrBaseline) {
+			http.Error(w, e.Error(), 422)
+			return
+		}
+		respond(w, v, e)
+	}))
+	mux.HandleFunc("POST /api/references", access(s, "maintainer", func(w http.ResponseWriter, r *http.Request, _ store.User) {
+		var b struct {
+			Name  string
+			Items []store.Reference
+		}
+		if !decode(w, r, &b) {
+			return
+		}
+		v, e := s.LoadReferences(r.Context(), b.Name, "维护者导入", b.Items)
+		respond(w, v, e)
+	}))
+	mux.HandleFunc("POST /api/references/{id}/report", access(s, "maintainer", func(w http.ResponseWriter, r *http.Request, _ store.User) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		var b store.Comparison
+		if !decode(w, r, &b) {
+			return
+		}
+		v, e := s.Compare(r.Context(), id, b)
+		respond(w, v, e)
+	}))
+	mux.HandleFunc("POST /api/references/{id}/import", access(s, "maintainer", func(w http.ResponseWriter, r *http.Request, _ store.User) {
+		id, ok := pathID(w, r)
+		if !ok {
+			return
+		}
+		n, e := s.PlanHistory(r.Context(), id)
+		respond(w, map[string]int{"created": n}, e)
+	}))
+}
