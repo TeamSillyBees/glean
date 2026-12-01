@@ -9,6 +9,8 @@ import {
   type Filter,
   type CoverageGroup,
   topicSlug,
+  openTopic,
+  sourceNames,
   type RefSet,
   type Report,
 } from "./data";
@@ -39,7 +41,7 @@ export function CoverageSummary() {
   const groups = coverage.data || [];
   const interrupted = groups.reduce((n, g) => n + g.interrupted, 0);
   const completed = groups.reduce((n, g) => n + g.completed, 0);
-  const paths: Record<string, string> = { query: "宽口检索", oai: "预印本更新", doi: "DOI 补查", volume: "会议卷", issn: "期刊 ISSN" };
+  const paths: Record<string, string> = { query: "宽口检索", feed: "预印本日期目录", oai: "预印本更新", doi: "DOI 补查", volume: "会议卷", issn: "期刊 ISSN" };
   const basis: Record<string, string> = { published: "发表日期", updated: "更新日期", edition: "会议年份" };
   return (
     <section className="coverage-summary" aria-label="采集覆盖进度">
@@ -90,6 +92,10 @@ export function Coverage({
     [busy, busySet] = useState(false),
     [more, setMore] = useState(false);
   const admin = user?.role === "maintainer";
+  const [creating,setCreating] = useState(false);
+  const [sourceText,setSourceText] = useState("");
+  const [sourceLimit,showSources] = useState(40);
+  const visibleSources = sources.filter((s) => [s.source,s.venue,s.selector].some((v) => v.toLowerCase().includes(sourceText.trim().toLowerCase())));
   const checkpointPath = "checkpoints?limit=50&interrupted=" + interrupted;
   useEffect(() => {
     const c = new AbortController();
@@ -288,7 +294,10 @@ export function Coverage({
       </section>
       <details className="panel">
         <summary>来源与检索配置（{sources.length}）</summary>
-        {sources.map((s) => (
+        <label>查找来源、载体或检索式
+          <input type="search" value={sourceText} onChange={(e) => {setSourceText(e.target.value);showSources(40);}} />
+        </label>
+        {visibleSources.slice(0,sourceLimit).map((s) => (
           <div className="source" key={s.source + s.selector}>
             <div>
               <b>{s.source}</b> · {s.venue || s.kind}
@@ -319,6 +328,7 @@ export function Coverage({
             )}
           </div>
         ))}
+        {visibleSources.length > sourceLimit && <button onClick={() => showSources(sourceLimit+40)}>显示更多来源范围</button>}
         {admin && (
           <form
             onSubmit={(e) => {
@@ -344,7 +354,7 @@ export function Coverage({
               <label>
                 来源
                 <select name="source">
-                  {[...new Set(sources.map((s) => s.source))].map((s) => (
+                  {sourceNames.map((s) => (
                     <option key={s}>{s}</option>
                   ))}
                 </select>
@@ -355,6 +365,7 @@ export function Coverage({
                   <option value="volume">会议卷</option>
                   <option value="issn">期刊 ISSN</option>
                   <option value="query">检索式</option>
+                  <option value="feed">预印本日期目录（范围标识 *）</option>
                   <option value="doi">DOI 补全</option>
                 </select>
               </label>
@@ -385,20 +396,38 @@ export function Coverage({
       {admin && (
         <details className="panel">
           <summary>主题口径与回溯起点</summary>
-          <form
+          <label>主题操作
+            <select value={creating ? "new" : "edit"} onChange={(e) => setCreating(e.target.value==="new")}>
+              <option value="edit">编辑当前主题</option><option value="new">新建主题</option>
+            </select>
+          </label>
+          <form key={String(creating)}
             onSubmit={(e) => {
               e.preventDefault();
               const f = new FormData(e.currentTarget);
               void act(async () => {
-                await api("topic", {
+                let schema;
+                try { schema = JSON.parse(String(f.get("schema"))); }
+                catch { throw new Error("维度配置的 JSON 格式有误，请检查括号和引号"); }
+                const slug = String(f.get("slug") || "");
+                await api(creating ? "topics" : "topic", {
+                  ...(creating ? {slug,name:f.get("name")} : {}),
                   from: f.get("from"),
                   threshold: Number(f.get("threshold")),
-                  schema: JSON.parse(String(f.get("schema"))),
+                  rule:f.get("rule"),
+                  schema,
                 });
+                if (creating) { openTopic(slug); return; }
                 reconfigure();
-              }, "主题配置已保存");
+              }, creating ? "主题已创建" : "主题配置已保存");
             }}
           >
+            {creating && <>
+              <label>主题名称<input required name="name" maxLength={100}/></label>
+              <label>主题标识（小写字母、数字或连字符）<input required name="slug" maxLength={64} pattern="[a-z0-9]+(-[a-z0-9]+)*"/></label>
+              <p>可沿用下方维度或修改。创建后可在「来源与检索配置」添加采集范围。</p>
+            </>}
+            <label>判读口径<textarea name="rule" rows={2} defaultValue={creating ? "" : topic.rule}/></label>
             <label>
               回溯起点
               <input
@@ -427,7 +456,7 @@ export function Coverage({
                 defaultValue={JSON.stringify(topic.schema, null, 2)}
               />
             </label>
-            <button>保存主题配置</button>
+            <button disabled={busy}>{creating ? "创建主题" : "保存主题配置"}</button>
           </form>
         </details>
       )}
@@ -460,10 +489,12 @@ function parseRefs(text: string) {
     });
 }
 export function References({
-  filters,
+  filters,topic,
 }: {
-  filters: Filter;
+  filters: Filter; topic:Topic;
 }) {
+  const labels:Record<string,string> = Object.fromEntries(topic.schema.dimensions.map((d) => [d.key,d.label]));
+  labels.status="纳排（按历史口径）";
   const [sets, setSets] = useState<RefSet[]>([]),
     [id, setID] = useState(""),
     [rep, report] = useState<Report | null>(null),
@@ -532,7 +563,7 @@ export function References({
         c.abort();
       };
     }
-  }, [id, filters]);
+  }, [id, filters, sets]);
   const rate = (n: number, d: number) =>
     d ? ((100 * n) / d).toFixed(2) + "%" : "暂无可比项";
   return (
@@ -551,7 +582,7 @@ export function References({
               ))}
             </select>
           </label>
-          <button
+          {["llm-agent","biomed-ai","biomed-worldmodel"].includes(topicSlug) && <button
             disabled={busy}
             onClick={() =>
               act(async () => {
@@ -562,7 +593,7 @@ export function References({
             }
           >
             载入历史参照书目
-          </button>
+          </button>}
           {id && (
             <button
               className="primary"
@@ -641,13 +672,7 @@ export function References({
             ) : (
               Object.entries(rep.totals.agreement).map(([k, v]) => (
                 <p key={k}>
-                  {{
-                    status: "纳排（按历史口径）",
-                    dir: "构建方向",
-                    task: "技术任务",
-                    llm_role: "LLM 角色",
-                    medical: "医学关联",
-                  }[k] || k}{" "}
+                  {labels[k] || k}{" "}
                   · {v.equal} / {v.compared}（{rate(v.equal, v.compared)}）
                 </p>
               ))
@@ -688,7 +713,7 @@ export function References({
                   </p>
                   {x.differences?.length && (
                     <small>
-                      分歧 {x.differences.join("、")} · 本轮 {x.actual} · 历史{" "}
+                      分歧 {x.differences.map((k) => labels[k] || k).join("、")} · 本轮 {x.actual} · 历史{" "}
                       {Object.values(x.expected).flat().join("、")}
                     </small>
                   )}

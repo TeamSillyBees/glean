@@ -12,10 +12,12 @@ import (
 	"net/url"
 	"os/exec"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/lib/pq"
 	"github.com/teamsillybees/glean/internal/collect"
 )
 
@@ -36,10 +38,41 @@ type RefSet struct {
 	Items  int    `json:"items"`
 }
 
-const historicalName = "LLM / Agent 历史书目 · 8ddb861"
+type archive struct {
+	name          string
+	count, shards int
+}
+
+var archives = map[string]archive{
+	DefaultTopic:        {"LLM / Agent 历史书目 · 8ddb861", 4059, 5},
+	"biomed-ai":         {"生物医学 AI 历史书目 · 8ddb861", 31399, 32},
+	"biomed-worldmodel": {"生物医学世界模型历史书目 · 8ddb861", 4037, 5},
+}
+
 const publicationEligibilityKey = "publication_eligibility"
 
-var ErrBaseline = errors.New("无法读取提交 8ddb861 的五个 llm-agent 分片")
+// Keys are the current comparison fields. Values name the original shard columns.
+var archivedFields = map[string]map[string]string{
+	DefaultTopic: {
+		"dir": "relation_direction", "task": "technical_tasks", "llm_role": "llm_role", "medical": "medical_flag",
+		"topic_status": "topic_status", publicationEligibilityKey: publicationEligibilityKey,
+	},
+	"biomed-ai": {
+		"biomedical_domains": "biomedical_domains", "ai_methods": "ai_methods", "technical_tasks": "technical_tasks", "ai_leadership": "ai_leadership",
+		"collection": "collection", "topic_status": "topic_status", "display_scope": "display_scope", "paper_type": "paper_type",
+	},
+	"biomed-worldmodel": {
+		"roles": "display_roles", "scale": "display_scale", "tasks": "display_tasks",
+		"inclusion_status": "inclusion_status", "scope_decision": "scope_decision",
+	},
+}
+
+var ErrBaseline = errors.New("无法读取提交 8ddb861 中该主题的完整历史分片")
+
+var (
+	epmcArticle = regexp.MustCompile(`(?i)^article/([a-z]+)/([a-z0-9_-]+)$`)
+	rxivContent = regexp.MustCompile(`(?i)^content/(10\.[0-9]{4,9}/[a-z0-9._-]+?)(?:v[1-9][0-9]*)?(?:\.(?:full(?:\.pdf)?|abstract))?$`)
+)
 
 func identity(r *Reference) {
 	if r.IDs == nil {
@@ -64,6 +97,17 @@ func identity(r *Reference) {
 			r.IDs["pmid"] = p
 		case "pmc.ncbi.nlm.nih.gov":
 			r.IDs["pmcid"] = path.Base(p)
+		case "europepmc.org", "www.europepmc.org":
+			if m := epmcArticle.FindStringSubmatch(p); m != nil {
+				for _, id := range collect.EuropePMCIDs(m[1], m[2]) {
+					r.IDs[id.Type] = id.Value
+				}
+			}
+		case "biorxiv.org", "www.biorxiv.org", "medrxiv.org", "www.medrxiv.org":
+			// A journal citation can link to its earlier preprint. Keep the explicit publication DOI.
+			if m := rxivContent.FindStringSubmatch(p); m != nil && strings.TrimSpace(r.IDs["doi"]) == "" {
+				r.IDs["doi"] = m[1]
+			}
 		case "dblp.org":
 			r.IDs["dblp"] = strings.TrimSuffix(strings.TrimPrefix(p, "rec/"), ".html")
 		}
@@ -89,10 +133,14 @@ func identity(r *Reference) {
 		}
 	}
 }
-func Historical(ctx context.Context) ([]Reference, error) {
-	out := make([]Reference, 0, 4059)
-	for i := 1; i <= 5; i++ {
-		name := fmt.Sprintf("8ddb861:data/baselines/llm-agent.%03d.ndjson.gz", i)
+func Historical(ctx context.Context, topic string) ([]Reference, error) {
+	spec, ok := archives[topic]
+	if !ok {
+		return nil, ErrInput
+	}
+	out := make([]Reference, 0, spec.count)
+	for i := 1; i <= spec.shards; i++ {
+		name := fmt.Sprintf("8ddb861:data/baselines/%s.%03d.ndjson.gz", topic, i)
 		b, err := exec.CommandContext(ctx, "git", "show", name).Output()
 		if err != nil {
 			return nil, ErrBaseline
@@ -105,23 +153,33 @@ func Historical(ctx context.Context) ([]Reference, error) {
 		scanner.Buffer(make([]byte, 65536), 4<<20)
 		for scanner.Scan() {
 			var v struct {
-				OriginalID, Title, Venue, URL, DOI, ArxivID string
-				Year                                        int
-				Dimensions                                  map[string][]string
+				Topic, OriginalID, Title, Venue, URL, DOI, ArxivID string
+				Year                                               int
+				Dimensions                                         map[string][]string
+				Raw                                                struct {
+					ISSNs         []string `json:"journal_issns"`
+					VerifiedISSNs []string `json:"journal_issns_verified"`
+					Eligibility   struct {
+						Passes json.RawMessage `json:"venue_passes_threshold"`
+					} `json:"eligibility_components"`
+				}
 			}
-			if json.Unmarshal(scanner.Bytes(), &v) != nil || v.OriginalID == "" {
+			if json.Unmarshal(scanner.Bytes(), &v) != nil || v.OriginalID == "" || v.Topic != topic {
 				gz.Close()
 				return nil, ErrBaseline
 			}
-			e := map[string][]string{
-				"dir":                     v.Dimensions["relation_direction"],
-				"task":                    v.Dimensions["technical_tasks"],
-				"medical":                 v.Dimensions["medical_flag"],
-				"llm_role":                v.Dimensions["llm_role"],
-				"topic_status":            v.Dimensions["topic_status"],
-				publicationEligibilityKey: v.Dimensions[publicationEligibilityKey],
+			e := historicalExpected(topic, v.Dimensions)
+			if topic == "biomed-ai" && string(v.Raw.Eligibility.Passes) == "false" {
+				e["venue_passes_threshold"] = []string{"false"}
 			}
-			out = append(out, Reference{Key: v.OriginalID, Title: v.Title, Venue: v.Venue, Link: v.URL, Year: v.Year, IDs: map[string]string{"doi": v.DOI, "arxiv": v.ArxivID}, Expected: e, Reason: "历史强模型书目"})
+			ids := map[string]string{"doi": v.DOI, "arxiv": v.ArxivID}
+			for _, issn := range append(v.Raw.VerifiedISSNs, v.Raw.ISSNs...) {
+				if issn = strings.TrimSpace(issn); issn != "" {
+					ids["issn"] = issn
+					break
+				}
+			}
+			out = append(out, Reference{Key: v.OriginalID, Title: v.Title, Venue: v.Venue, Link: v.URL, Year: v.Year, IDs: ids, Expected: e, Reason: "历史主题书目"})
 		}
 		err = scanner.Err()
 		gz.Close()
@@ -129,10 +187,20 @@ func Historical(ctx context.Context) ([]Reference, error) {
 			return nil, ErrBaseline
 		}
 	}
-	if len(out) != 4059 {
+	if len(out) != spec.count {
 		return nil, ErrBaseline
 	}
 	return out, nil
+}
+
+func historicalExpected(topic string, d map[string][]string) map[string][]string {
+	e := map[string][]string{}
+	for k, old := range archivedFields[topic] {
+		if len(d[old]) > 0 {
+			e[k] = d[old]
+		}
+	}
+	return e
 }
 
 // A row can bridge two earlier citations. Keep every confirmed identifier so the
@@ -227,7 +295,7 @@ func distinctReferences(items []Reference) ([]Reference, error) {
 }
 func (s *Store) LoadReferences(ctx context.Context, topic, name, origin string, items []Reference) (RefSet, error) {
 	var set RefSet
-	if strings.TrimSpace(name) == "" || len(name) > 256 || len(items) == 0 || len(items) > 20000 {
+	if strings.TrimSpace(name) == "" || len(name) > 256 || len(items) == 0 || (len(items) > 20000 && (origin != "8ddb861" || len(items) != archives[topic].count)) {
 		return set, ErrInput
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
@@ -236,11 +304,23 @@ func (s *Store) LoadReferences(ctx context.Context, topic, name, origin string, 
 	}
 	defer tx.Rollback()
 	set = RefSet{ID: s.IDs.Generate().Int64(), Name: name, Origin: origin}
-	err = tx.QueryRowContext(ctx, `INSERT INTO reference_sets(id,topic_id,name,origin) SELECT $1,id,$2,$3 FROM topics WHERE slug=$4 ON CONFLICT DO NOTHING RETURNING id`, set.ID, name, origin, topic).Scan(&set.ID)
+	err = tx.QueryRowContext(ctx, `INSERT INTO reference_sets(id,topic_id,name,origin,archive_ids_loaded)
+		SELECT $1,id,$2,$3,$3='8ddb861' FROM topics WHERE slug=$4 ON CONFLICT DO NOTHING RETURNING id`, set.ID, name, origin, topic).Scan(&set.ID)
 	if errors.Is(err, sql.ErrNoRows) && origin == "8ddb861" {
-		err = tx.QueryRowContext(ctx, `SELECT s.id,count(i.item_key) FROM reference_sets s JOIN reference_items i ON i.set_id=s.id JOIN topics t ON t.id=s.topic_id WHERE t.slug=$3 AND s.name=$1 AND s.origin=$2 GROUP BY s.id`, name, origin, topic).Scan(&set.ID, &set.Items)
+		var loaded bool
+		err = tx.QueryRowContext(ctx, `SELECT s.id,s.archive_ids_loaded,(SELECT count(*) FROM reference_items i WHERE i.set_id=s.id)
+			FROM reference_sets s JOIN topics t ON t.id=s.topic_id WHERE t.slug=$3 AND s.name=$1 AND s.origin=$2 FOR UPDATE OF s`,
+			name, origin, topic).Scan(&set.ID, &loaded, &set.Items)
 		if err != nil {
 			return set, err
+		}
+		if set.Items != archives[topic].count {
+			return set, ErrBaseline
+		}
+		if !loaded {
+			if err = restoreArchiveIDs(ctx, tx, set, items); err != nil {
+				return set, err
+			}
 		}
 		return set, tx.Commit()
 	}
@@ -250,35 +330,89 @@ func (s *Store) LoadReferences(ctx context.Context, topic, name, origin string, 
 	if err != nil {
 		return set, err
 	}
-	stmt, err := tx.PrepareContext(ctx, "INSERT INTO reference_items VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
-	if err != nil {
-		return set, err
-	}
-	defer stmt.Close()
 	unique, err := distinctReferences(items)
 	if err != nil {
 		return set, err
 	}
+	if origin == "8ddb861" && len(unique) != archives[topic].count {
+		return set, ErrBaseline
+	}
+	stmt, err := tx.PrepareContext(ctx, pq.CopyIn("reference_items", "set_id", "item_key", "title", "venue", "year", "link", "ids", "expected", "reason"))
+	if err != nil {
+		return set, err
+	}
+	defer stmt.Close()
 	for _, r := range unique {
 		ids, _ := json.Marshal(r.IDs)
 		expected, _ := json.Marshal(r.Expected)
-		_, err = stmt.ExecContext(ctx, set.ID, r.Key, r.Title, r.Venue, r.Year, r.Link, string(ids), string(expected), r.Reason)
-		if err != nil {
+		if _, err = stmt.ExecContext(ctx, set.ID, r.Key, r.Title, r.Venue, r.Year, r.Link, string(ids), string(expected), r.Reason); err != nil {
 			return set, err
 		}
-		set.Items++
 	}
-	if origin == "8ddb861" && set.Items != 4059 {
-		return set, ErrBaseline
+	if _, err = stmt.ExecContext(ctx); err != nil {
+		return set, err
 	}
+	if err = stmt.Close(); err != nil {
+		return set, err
+	}
+	set.Items = len(unique)
 	return set, tx.Commit()
 }
+
+// Enrich sets imported by an earlier release in place. Their item keys, saved reports
+// and history-crawl links continue to refer to the same bibliography.
+func restoreArchiveIDs(ctx context.Context, tx *sql.Tx, set RefSet, items []Reference) error {
+	items, err := distinctReferences(items)
+	if err != nil || len(items) != set.Items {
+		return ErrBaseline
+	}
+	byKey := make(map[string]map[string]string, len(items))
+	for _, r := range items {
+		byKey[r.Key] = r.IDs
+	}
+	b, err := json.Marshal(byKey)
+	if err != nil {
+		return err
+	}
+	var matched int
+	err = tx.QueryRowContext(ctx, `WITH matches AS MATERIALIZED (
+		SELECT i.item_key,i.ids||x.value ids,i.ids AS old FROM jsonb_each($2::jsonb) x
+		JOIN reference_items i ON i.set_id=$1 AND i.item_key=x.key
+	), updated AS (UPDATE reference_items i SET ids=m.ids FROM matches m
+		WHERE i.set_id=$1 AND i.item_key=m.item_key AND m.old<>m.ids)
+	SELECT count(*) FROM matches`, set.ID, string(b)).Scan(&matched)
+	if err != nil {
+		return err
+	}
+	if matched != set.Items {
+		return ErrBaseline
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE reference_sets SET archive_ids_loaded=true WHERE id=$1", set.ID)
+	return err
+}
+
 func (s *Store) LoadHistorical(ctx context.Context, topic string) (RefSet, error) {
-	rs, err := Historical(ctx)
+	spec, ok := archives[topic]
+	if !ok {
+		return RefSet{}, ErrInput
+	}
+	set := RefSet{Name: spec.name, Origin: "8ddb861"}
+	err := s.DB.QueryRowContext(ctx, `SELECT r.id,count(i.item_key) FROM reference_sets r JOIN topics t ON t.id=r.topic_id
+		JOIN reference_items i ON i.set_id=r.id WHERE t.slug=$1 AND r.name=$2 AND r.origin='8ddb861' AND r.archive_ids_loaded GROUP BY r.id`, topic, spec.name).Scan(&set.ID, &set.Items)
+	if err == nil {
+		if set.Items != spec.count {
+			return set, ErrBaseline
+		}
+		return set, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return set, err
+	}
+	rs, err := Historical(ctx, topic)
 	if err != nil {
 		return RefSet{}, err
 	}
-	return s.LoadReferences(ctx, topic, historicalName, "8ddb861", rs)
+	return s.LoadReferences(ctx, topic, spec.name, "8ddb861", rs)
 }
 func (s *Store) Sets(ctx context.Context, topic string) ([]RefSet, error) {
 	rows, err := s.DB.QueryContext(ctx, "SELECT s.id,s.name,s.origin,count(i.item_key) FROM reference_sets s JOIN topics t ON t.id=s.topic_id LEFT JOIN reference_items i ON i.set_id=s.id WHERE t.slug=$1 GROUP BY s.id ORDER BY s.id DESC", topic)
@@ -307,13 +441,10 @@ func (s *Store) PlanHistory(ctx context.Context, slug string, setID int64) (int,
 	if err = tx.QueryRowContext(ctx, `SELECT t.id,t.backfill_from::text FROM reference_sets r JOIN topics t ON t.id=r.topic_id WHERE r.id=$1 AND t.slug=$2`, setID, slug).Scan(&topic, &start); err != nil {
 		return 0, err
 	}
-	yes, err := s.enqueue(ctx, tx, topic, sql.NullInt64{}, collect.Scope{Source: "history", Kind: "reference", Selector: strconv.FormatInt(setID, 10), Mode: "backfill", Basis: "edition", From: start, To: start, TopicSince: start}, "")
+	window := s.newWindow(sql.NullInt64{}, collect.Scope{Source: "history", Kind: "reference", Selector: strconv.FormatInt(setID, 10), Mode: "backfill", Basis: "edition", From: start, To: start, TopicSince: start}, "")
+	n, err := s.enqueueWindows(ctx, tx, topic, []plannedWindow{window})
 	if err != nil {
 		return 0, err
-	}
-	n := 0
-	if yes {
-		n = 1
 	}
 	return n, tx.Commit()
 }

@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/lib/pq"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 type Reading struct {
@@ -19,6 +21,7 @@ type Reading struct {
 	Updated time.Time `json:"updated"`
 }
 type SavedView struct {
+	Topic   string    `json:"topic,omitempty"`
 	Name    string    `json:"name"`
 	Filters Filters   `json:"filters"`
 	Updated time.Time `json:"updated"`
@@ -46,7 +49,7 @@ func (s *Store) Personal(ctx context.Context, user int64) (Personal, error) {
 	if err = rows.Err(); err != nil {
 		return p, err
 	}
-	rows, err = s.DB.QueryContext(ctx, "SELECT name,filters,updated_at FROM user_saved_views WHERE user_id=$1 ORDER BY name", user)
+	rows, err = s.DB.QueryContext(ctx, "SELECT t.slug,v.name,v.filters,v.updated_at FROM user_saved_views v JOIN topics t ON t.id=v.topic_id WHERE user_id=$1 ORDER BY t.slug,v.name", user)
 	if err != nil {
 		return p, err
 	}
@@ -54,7 +57,7 @@ func (s *Store) Personal(ctx context.Context, user int64) (Personal, error) {
 	for rows.Next() {
 		var x SavedView
 		var raw []byte
-		if err = rows.Scan(&x.Name, &raw, &x.Updated); err != nil {
+		if err = rows.Scan(&x.Topic, &x.Name, &raw, &x.Updated); err != nil {
 			return p, err
 		}
 		if err = json.Unmarshal(raw, &x.Filters); err != nil {
@@ -102,8 +105,21 @@ func (s *Store) MergePersonal(ctx context.Context, user int64, p Personal) error
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO user_saved_views VALUES($1,$2,$3,least($4,clock_timestamp())) ON CONFLICT(user_id,name)
-       DO UPDATE SET filters=excluded.filters,updated_at=excluded.updated_at WHERE user_saved_views.updated_at<excluded.updated_at`, user, v.Name, string(b), v.Updated)
+		if v.Topic == "" {
+			v.Topic = DefaultTopic
+		}
+		var topicID int64
+		err = tx.QueryRowContext(ctx, "SELECT id FROM topics WHERE slug=$1 FOR KEY SHARE", v.Topic).Scan(&topicID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w，保存视图所属的主题不存在", ErrInput)
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO user_saved_views(user_id,name,filters,updated_at,topic_id)
+			VALUES($1,$2,$3,least($4,clock_timestamp()),$5)
+			ON CONFLICT(user_id,topic_id,name) DO UPDATE SET filters=excluded.filters,updated_at=excluded.updated_at
+			WHERE user_saved_views.updated_at<excluded.updated_at`, user, v.Name, string(b), v.Updated, topicID)
 		if err != nil {
 			return err
 		}

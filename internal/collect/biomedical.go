@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -49,16 +50,55 @@ func (d pubmedDate) value() string {
 	return ym
 }
 
+// Normal pages keep their numeric offsets. Over-limit searches retain disjoint PMID
+// intervals and the offset inside the first interval, including across worker restarts.
+type pmidRange struct{ First, Last int64 }
+type pubmedCursor struct {
+	Ranges []pmidRange
+	Offset int
+}
+
+func (c pubmedCursor) encode() string {
+	if len(c.Ranges) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(c)
+	return string(b)
+}
+func readPubmedCursor(cursor string) (pubmedCursor, error) {
+	var c pubmedCursor
+	if !strings.HasPrefix(cursor, "{") {
+		n, err := offsetValue(cursor)
+		c.Offset = n
+		return c, err
+	}
+	if json.Unmarshal([]byte(cursor), &c) != nil || len(c.Ranges) == 0 || len(c.Ranges) > 33 || c.Offset < 0 || c.Offset >= 9999 {
+		return c, errFormat
+	}
+	var previous int64
+	for _, r := range c.Ranges {
+		if r.First <= previous || r.Last < r.First || r.Last > math.MaxInt32 {
+			return c, errFormat
+		}
+		previous = r.Last
+	}
+	return c, nil
+}
 func pubmed(ctx context.Context, a *adapter, s Scope, cursor string) (Page, error) {
-	offset, err := offsetValue(cursor)
+	position, err := readPubmedCursor(cursor)
 	if err != nil {
 		return Page{}, err
 	}
+	offset := position.Offset
 	dateType := "pdat"
 	term := s.Selector
 	if s.Mode == "incremental" {
 		dateType = "mdat"
-		term += " AND (" + strings.ReplaceAll(s.TopicSince, "-", "/") + "[dp] : 3000[dp])"
+		term = "(" + term + ") AND (" + strings.ReplaceAll(s.TopicSince, "-", "/") + "[dp] : 3000[dp])"
+	}
+	if len(position.Ranges) > 0 {
+		r := position.Ranges[0]
+		term = fmt.Sprintf("(%s) AND %d:%d[uid]", term, r.First, r.Last)
 	}
 	q := url.Values{"db": {"pubmed"}, "term": {term}, "datetype": {dateType}, "mindate": {strings.ReplaceAll(s.From, "-", "/")}, "maxdate": {strings.ReplaceAll(s.To, "-", "/")}, "retmode": {"json"}, "retstart": {strconv.Itoa(offset)}, "retmax": {strconv.Itoa(pageSize)}}
 	resp, err := a.get(ctx, a.endpoint+"/esearch.fcgi", q, s.Source)
@@ -83,14 +123,43 @@ func pubmed(ctx context.Context, a *adapter, s Scope, cursor string) (Page, erro
 	if err != nil {
 		return Page{}, errFormat
 	}
+	if len(position.Ranges) > 0 {
+		r := position.Ranges[0]
+		if int64(total) > r.Last-r.First+1 {
+			return Page{}, errFormat
+		}
+		for _, id := range search.Result.IDs {
+			n, e := strconv.ParseInt(id, 10, 64)
+			if e != nil || n < r.First || n > r.Last {
+				return Page{}, errFormat
+			}
+		}
+	}
 	if total > 9999 {
-		return Page{}, &SourceError{Message: "PubMed 单次检索超过 9,999 条，请拆分日期范围"}
+		if len(position.Ranges) == 0 {
+			// ESearch changes the meaning of UID ranges with endpoints above 2^31-1.
+			position.Ranges = []pmidRange{{1, math.MaxInt32}}
+		}
+		r := position.Ranges[0]
+		mid := r.First + (r.Last-r.First)/2
+		position.Ranges = append([]pmidRange{{r.First, mid}, {mid + 1, r.Last}}, position.Ranges[1:]...)
+		position.Offset = 0
+		return Page{Next: position.encode(), AdvancedRange: true}, nil
 	}
 	next, err := offsetNext(offset, len(search.Result.IDs), total)
 	if err != nil {
 		return Page{}, err
 	}
-	p := Page{Next: next, Scanned: len(search.Result.IDs)}
+	if len(position.Ranges) > 0 {
+		if next == "" {
+			position.Ranges = position.Ranges[1:]
+			position.Offset = 0
+		} else {
+			position.Offset = offset + len(search.Result.IDs)
+		}
+		next = position.encode()
+	}
+	p := Page{Next: next, Scanned: len(search.Result.IDs), AdvancedRange: next != "" && len(search.Result.IDs) == 0}
 	if len(search.Result.IDs) == 0 {
 		return p, nil
 	}
@@ -188,6 +257,23 @@ func pubmed(ctx context.Context, a *adapter, s Scope, cursor string) (Page, erro
 	return p, nil
 }
 
+// EuropePMCIDs gives archived article links and live results the same identifiers.
+func EuropePMCIDs(source, id string) []Identifier {
+	source = strings.ToUpper(source)
+	var r Record
+	switch source {
+	case "MED":
+		r.biomedicalIDs(id, "")
+	case "PMC":
+		id = strings.ToUpper(id)
+		r.biomedicalIDs("", id)
+	case "PPR":
+		id = strings.ToUpper(id)
+	}
+	r.identify("epmc", source+"/"+id)
+	return r.IDs
+}
+
 func europePMC(ctx context.Context, a *adapter, s Scope, cursor string) (Page, error) {
 	date := "FIRST_PDATE:[" + s.From + " TO " + s.To + "]"
 	if s.Mode == "incremental" {
@@ -196,6 +282,7 @@ func europePMC(ctx context.Context, a *adapter, s Scope, cursor string) (Page, e
 	q := url.Values{"query": {"(" + s.Selector + ") AND " + date}, "resultType": {"core"}, "format": {"json"}, "pageSize": {strconv.Itoa(pageSize)}, "cursorMark": {cursorOrStar(cursor)}}
 	var v struct {
 		Next       string `json:"nextCursorMark"`
+		HitCount   *int
 		ResultList struct{ Result []json.RawMessage }
 	}
 	if err := a.json(ctx, s, q, &v); err != nil {
@@ -208,17 +295,42 @@ func europePMC(ctx context.Context, a *adapter, s Scope, cursor string) (Page, e
 	for _, raw := range v.ResultList.Result {
 		var x struct {
 			ID, Source, Title, DOI, PMID, PMCID, AbstractText, FirstPublicationDate, License string
-			JournalInfo                                                                      struct{ Journal struct{ Title string } }
-			AuthorList                                                                       struct{ Author []struct{ FullName string } }
+			JournalInfo                                                                      struct {
+				Journal              struct{ Title string }
+				PrintPublicationDate string
+			}
+			BookOrReportDetails   struct{ Publisher string }
+			CommentCorrectionList struct {
+				CommentCorrection []struct{ Type, Source, ID string }
+			}
+			AuthorList struct{ Author []struct{ FullName string } }
 		}
 		if json.Unmarshal(raw, &x) != nil || x.ID == "" || x.Source == "" {
 			p.reject(raw, "Europe PMC 记录缺少标识")
 			continue
 		}
 		r := Record{Key: x.Source + "/" + x.ID, URL: "https://europepmc.org/article/" + url.PathEscape(x.Source) + "/" + url.PathEscape(x.ID), Bibliography: Bibliography{Title: x.Title, Venue: x.JournalInfo.Journal.Title, Abstract: x.AbstractText, Published: x.FirstPublicationDate, License: x.License}}
-		r.identify("epmc", r.Key)
+		if x.Source == "PPR" {
+			r.PreprintDate = r.Published
+			r.Venue = x.BookOrReportDetails.Publisher
+		} else {
+			r.PrintDate = datePart(x.JournalInfo.PrintPublicationDate)
+		}
+		r.IDs = EuropePMCIDs(x.Source, x.ID)
 		r.publicationIDs(x.DOI, "")
 		r.biomedicalIDs(x.PMID, x.PMCID)
+		for _, link := range x.CommentCorrectionList.CommentCorrection {
+			switch strings.ToLower(link.Type) {
+			case "preprint of":
+				if x.Source == "PPR" && link.Source == "MED" && pmidPattern.MatchString(link.ID) {
+					r.relate("preprint_of", "pmid", link.ID)
+				}
+			case "has preprint", "preprint in":
+				if link.Source == "PPR" && link.ID != "" {
+					r.relate("has_preprint", "epmc", "PPR/"+link.ID)
+				}
+			}
+		}
 		for _, a := range x.AuthorList.Author {
 			r.Authors = append(r.Authors, a.FullName)
 		}
@@ -226,11 +338,11 @@ func europePMC(ctx context.Context, a *adapter, s Scope, cursor string) (Page, e
 			return Page{}, err
 		}
 	}
-	if len(v.ResultList.Result) >= pageSize {
-		if v.Next == "" || v.Next == cursor {
-			return Page{}, errFormat
-		}
+	n := len(v.ResultList.Result)
+	if n > 0 && v.Next != "" && v.Next != cursorOrStar(cursor) && (cursor != "" || v.HitCount == nil || n < *v.HitCount) {
 		p.Next = v.Next
+	} else if (n > 0 && cursor != "" && v.Next == cursor) || (cursor == "" && v.HitCount != nil && n < *v.HitCount) || (n == pageSize && v.HitCount == nil) {
+		return Page{}, errFormat
 	}
 	return p, nil
 }

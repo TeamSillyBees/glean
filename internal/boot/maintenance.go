@@ -165,7 +165,7 @@ func maintenance(mux *http.ServeMux, s *store.Store) {
 		if !decode(w, r, &b) {
 			return
 		}
-		if b.Selector == "" || len(b.Selector) > 2048 || (b.Kind != "volume" && b.Kind != "issn" && b.Kind != "doi" && b.Kind != "oai" && b.Kind != "query") {
+		if b.Selector == "" || len(b.Selector) > 2048 {
 			http.Error(w, "来源范围无效", 400)
 			return
 		}
@@ -184,8 +184,10 @@ func maintenance(mux *http.ServeMux, s *store.Store) {
 			return
 		}
 		clock := map[string]string{"acl": "edition", "dblp": "edition", "openreview": "edition", "crossref": "updated", "arxiv": "updated", "pubmed": "updated", "europepmc": "updated", "semanticscholar": "published", "unpaywall": "updated", "openalex": b.Basis}
+		clock["biorxiv"], clock["medrxiv"] = "published", "published"
 		validKind := map[string]bool{"oai": b.Source == "arxiv" && b.Selector == "tracked-preprints", "query": b.Source == "arxiv" || b.Source == "crossref" || b.Source == "openalex" || b.Source == "semanticscholar" || b.Source == "europepmc" || b.Source == "pubmed",
 			"volume": clock[b.Source] == "edition", "issn": b.Source == "openalex" || b.Source == "crossref", "doi": b.Source == "unpaywall" && b.Selector == "*"}
+		validKind["feed"] = (b.Source == "biorxiv" || b.Source == "medrxiv") && b.Selector == "*"
 		if !validKind[b.Kind] || clock[b.Source] != b.Basis || (b.Kind != "volume" && (b.Year != 0 || b.Basis == "edition")) {
 			http.Error(w, "该来源不支持所选范围或增量日期口径", 400)
 			return

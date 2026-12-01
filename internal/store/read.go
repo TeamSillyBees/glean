@@ -33,7 +33,9 @@ func (s *Store) Checkpoints(ctx context.Context, topic string, before int64, lim
 	rows, err := s.DB.QueryContext(ctx, `SELECT j.id,c.source,c.path_kind,c.selector,coalesce(v.name,''),c.mode,c.window_from::text,
 		c.window_to::text,j.status,c.pages,c.records,c.cursor_value<>'',j.attempts,
 		CASE WHEN budget.blocked AND j.status='queued' THEN greatest(j.run_after,slot.available_at,((now() AT TIME ZONE 'UTC')::date+1)::timestamp AT TIME ZONE 'UTC')
-		WHEN j.status='queued' AND slot.claim_id IS NULL THEN greatest(j.run_after,slot.available_at) ELSE j.run_after END,
+		WHEN j.status='queued' AND slot.claim_id IS NULL AND NOT EXISTS (
+			SELECT FROM reusable_crawl_pages h WHERE h.receiver=c.id)
+			THEN greatest(j.run_after,slot.available_at) ELSE j.run_after END,
 		CASE WHEN budget.blocked AND j.status='queued' AND j.last_error='' THEN '宽口检索今日额度已用完，次日自动续页' ELSE j.last_error END,
 		c.basis,(SELECT count(*) FROM crawl_rejections WHERE checkpoint_id=c.id),budget.blocked AND j.status='queued' AND j.last_error='',j.awaiting_publication
 		FROM jobs j JOIN crawl_checkpoints c ON j.checkpoint_id=c.id JOIN topics t ON c.topic_id=t.id

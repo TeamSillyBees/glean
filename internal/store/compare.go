@@ -50,6 +50,45 @@ func acceptable(e map[string][]string) []string {
 	if len(e["status"]) > 0 {
 		return e["status"]
 	}
+	if labels := e["inclusion_status"]; len(labels) == 1 {
+		switch labels[0] {
+		case "正式纳入", "预印本候选", "发表门槛之外":
+			return labels
+		case "邻近工作（已区分）":
+			return []string{"邻近工作或方法对照"}
+		case "明确非主题（已审保留）":
+			return []string{"明确非主题"}
+		case "背景报道（非研究论文）", "撤回/撤稿记录":
+			return []string{"撤稿或非研究背景"}
+		}
+		return nil
+	}
+	if collection := e["collection"]; len(collection) == 1 {
+		switch collection[0] {
+		case "正式纳入", "预印本候选":
+			return collection
+		case "范围外":
+			if slices.Contains(e["topic_status"], "文类范围外（未核读内容）") && len(e["paper_type"]) == 1 {
+				switch e["paper_type"][0] {
+				case "新闻/评论", "医学新闻访谈", "新闻", "关注声明", "患者科普", "播客访谈":
+					return []string{"撤稿或非研究背景"}
+				}
+			}
+			if slices.Contains(e["topic_status"], "主题范围外已核") || slices.Contains(e["topic_status"], "主题范围外（科学片段核读）") || slices.Equal(e["biomedical_domains"], []string{"非生物医学"}) {
+				return []string{"明确非主题"}
+			}
+			if slices.Contains(e["venue_passes_threshold"], "false") {
+				return []string{"发表门槛之外"}
+			}
+			if len(e["display_scope"]) == 1 {
+				switch e["display_scope"][0] {
+				case "期刊 · JIF 4–10", "期刊 · JIF < 4", "会议 · CCF B", "会议 · CCF C":
+					return []string{"发表门槛之外"}
+				}
+			}
+		}
+		return nil
+	}
 	// The historical label combined two results. Preserve that granularity in the comparison.
 	if slices.Contains(e["topic_status"], "范围外／方法对照") {
 		return []string{"明确非主题", "邻近工作或方法对照"}
@@ -138,7 +177,9 @@ func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report,
     refs AS MATERIALIZED (SELECT r.*,n.venue_id,coalesce(regexp_replace(r.ids->>'acl','[.][^.]+$',''),'') acl_volume,
         coalesce(nullif(r.year,0),substring(r.ids->>'acl' FROM '^([0-9]{4})[.]')::int,0) scope_year,
         CASE WHEN r.ids ? 'arxiv' OR starts_with(r.ids->>'doi','10.48550/arxiv.') THEN 'arxiv'
-            WHEN lower(btrim(r.venue)) IN ('arxiv','biorxiv','medrxiv') THEN lower(btrim(r.venue)) END preprint_source
+            WHEN lower(btrim(r.venue)) ~ '^biorxiv\M' OR r.link ~* '^https?://(www[.])?biorxiv[.]org/' THEN 'biorxiv'
+            WHEN lower(btrim(r.venue)) ~ '^medrxiv\M' OR r.link ~* '^https?://(www[.])?medrxiv[.]org/' THEN 'medrxiv'
+            WHEN lower(btrim(r.venue))='arxiv' THEN 'arxiv' END preprint_source
         FROM items r JOIN names n ON n.venue=r.venue AND n.issn=coalesce(r.ids->>'issn','')),
     routes AS (SELECT DISTINCT venue_id,acl_volume,scope_year FROM refs WHERE scope_year BETWEEN ` + q.arg(since) + ` AND ` + q.arg(until) + `
         AND (SELECT backfill_from<=current_date FROM topics WHERE id=` + topic + `)),
@@ -163,13 +204,14 @@ func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report,
     source_checks AS (
         SELECT venue_id,acl_volume,scope_year,source,bool_and(checked) checked,bool_or(incomplete) incomplete,bool_or(interrupted) interrupted
         FROM selector_checks GROUP BY venue_id,acl_volume,scope_year,source),
-    coverage AS (
+    coverage AS MATERIALIZED (
         SELECT venue_id,acl_volume,scope_year,bool_or(checked) AND NOT bool_or(incomplete) complete,bool_or(interrupted) interrupted
         FROM source_checks GROUP BY venue_id,acl_volume,scope_year),
-    query_gaps AS (SELECT DISTINCT r.scope_year FROM routes r JOIN runs c
-        ON r.scope_year BETWEEN extract(year FROM c.window_from) AND extract(year FROM c.window_to)
-        WHERE c.path_kind='query' AND c.interrupted),
-    independent AS NOT MATERIALIZED (
+    query_gaps AS (SELECT DISTINCT generate_series(extract(year FROM window_from)::int,extract(year FROM window_to)::int) scope_year,
+        CASE WHEN path_kind='feed' THEN source ELSE '' END feed
+        FROM runs WHERE path_kind IN ('query','feed') AND interrupted),
+    preprints AS (SELECT DISTINCT source FROM enabled WHERE path_kind IN ('query','feed') AND source IN ('arxiv','biorxiv','medrxiv')),
+    independent AS MATERIALIZED (
         SELECT p.id,p.title FROM papers p JOIN topic_memberships m ON m.paper_id=p.id
         WHERE m.topic_id=` + topic + ` AND p.merged_into IS NULL AND EXISTS(
             SELECT FROM source_observations o JOIN crawl_hits h ON h.observation_id=o.id
@@ -178,14 +220,19 @@ func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report,
     hits AS (
       SELECT r.item_key,i.paper_id FROM refs r CROSS JOIN LATERAL jsonb_each_text(r.ids-'issn') k JOIN paper_identifiers i ON (i.id_type,i.id_value)=(k.key,k.value) AND i.independently_seen
       UNION SELECT r.item_key,o.paper_id FROM refs r JOIN source_observations o ON o.link=r.link AND r.link<>'' AND o.source<>'history' AND o.paper_id IS NOT NULL
-    ), discovered AS (SELECT h.item_key,array_agg(DISTINCT h.paper_id) ids FROM hits h JOIN independent p ON p.id=h.paper_id GROUP BY h.item_key)
+    ), discovered AS MATERIALIZED (SELECT h.item_key,array_agg(DISTINCT h.paper_id) ids FROM hits h JOIN independent p ON p.id=h.paper_id GROUP BY h.item_key)
     SELECT r.item_key,r.title,r.expected,r.scope_year,coalesce(d.ids,'{}'),coalesce(m.machine,'{}'),vs.paper_id IS NOT NULL,
-      EXISTS(SELECT FROM independent p WHERE r.title<>'' AND lower(p.title)=lower(r.title)),
-      cv.scope_year IS NOT NULL OR EXISTS(SELECT FROM enabled WHERE path_kind='query' AND source=r.preprint_source),
-      coalesce(cv.interrupted,false) OR ((cv.scope_year IS NULL OR r.preprint_source IS NOT NULL OR btrim(r.venue)='预印本') AND gap.scope_year IS NOT NULL),
+      matched_title.title IS NOT NULL,
+      cv.scope_year IS NOT NULL OR preprints.source IS NOT NULL,
+      coalesce(cv.interrupted,false) OR feed_gap.scope_year IS NOT NULL
+        OR ((cv.scope_year IS NULL OR r.preprint_source IS NOT NULL OR btrim(r.venue)='预印本') AND gap.scope_year IS NOT NULL),
       coalesce(cv.complete,false),coalesce(nullif(btrim(r.venue),''),r.ids->>'issn',r.preprint_source,''),
       coalesce(j.stage,'') FROM refs r LEFT JOIN discovered d ON d.item_key=r.item_key
-      LEFT JOIN coverage cv USING(venue_id,acl_volume,scope_year) LEFT JOIN query_gaps gap ON gap.scope_year=r.scope_year
+      LEFT JOIN (SELECT DISTINCT lower(title) title FROM independent WHERE title<>'') matched_title ON matched_title.title=lower(r.title)
+      LEFT JOIN preprints ON preprints.source=r.preprint_source
+      LEFT JOIN coverage cv USING(venue_id,acl_volume,scope_year)
+      LEFT JOIN query_gaps gap ON gap.scope_year=r.scope_year AND gap.feed=''
+      LEFT JOIN query_gaps feed_gap ON feed_gap.scope_year=r.scope_year AND feed_gap.feed=r.preprint_source
       LEFT JOIN topic_memberships m ON m.topic_id=` + topic + ` AND m.paper_id=d.ids[1] LEFT JOIN visible vs ON vs.paper_id=m.paper_id
       LEFT JOIN screening_jobs j ON (j.topic_id,j.paper_id)=(m.topic_id,m.paper_id) ORDER BY r.item_key`
 	rows, err := tx.QueryContext(ctx, sqlText, q.args...)

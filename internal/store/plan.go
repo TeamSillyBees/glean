@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -76,7 +77,10 @@ func (s *Store) Plan(ctx context.Context, o PlanOptions) (int, error) {
 	if len(entries) == 0 {
 		return 0, ErrScopes
 	}
-	created := 0
+	var windows []plannedWindow
+	add := func(v sql.NullInt64, scope collect.Scope, epoch string) {
+		windows = append(windows, s.newWindow(v, scope, epoch))
+	}
 	for _, e := range entries {
 		if e.kind == "oai" {
 			if o.Mode != "incremental" {
@@ -119,12 +123,17 @@ func (s *Store) Plan(ctx context.Context, o PlanOptions) (int, error) {
 				archive := scope
 				archive.From = max(scope.TopicSince, first.Format(time.DateOnly))
 				archive.To = first.AddDate(0, 1, -1).Format(time.DateOnly)
-				added, err := s.enqueue(ctx, tx, topicID, e.venueID, archive, to.Format(time.DateOnly))
-				if err != nil {
-					return 0, err
-				}
-				if added {
-					created++
+				if e.kind == "feed" {
+					day := first
+					if day.Before(since) {
+						day = since
+					}
+					for ; day.Before(first.AddDate(0, 1, 0)); day = day.AddDate(0, 0, 1) {
+						archive.From, archive.To = day.Format(time.DateOnly), day.Format(time.DateOnly)
+						add(e.venueID, archive, to.Format(time.DateOnly))
+					}
+				} else {
+					add(e.venueID, archive, to.Format(time.DateOnly))
 				}
 			}
 		}
@@ -149,68 +158,91 @@ func (s *Store) Plan(ctx context.Context, o PlanOptions) (int, error) {
 			scope.From, scope.To = scope.TopicSince, scope.TopicSince
 			for _, v := range dois {
 				scope.Selector = v
-				ok, err := s.enqueue(ctx, tx, topicID, e.venueID, scope, to.Format("2006-01")+"-01")
-				if err != nil {
-					return 0, err
-				}
-				if ok {
-					created++
-				}
+				add(e.venueID, scope, to.Format("2006-01")+"-01")
 			}
 			continue
 		}
 		for !start.After(end) {
 			last := end
-			if !e.year.Valid && (o.Mode == "backfill" || scope.Basis == "published") {
+			if e.source == "pubmed" || e.kind == "feed" {
+				last = start
+			} else if !e.year.Valid && (o.Mode == "backfill" || scope.Basis == "published") {
 				monthEnd := time.Date(start.Year(), start.Month()+1, 0, 0, 0, 0, 0, time.UTC)
 				if monthEnd.Before(last) {
 					last = monthEnd
 				}
 			}
 			scope.From, scope.To = start.Format(time.DateOnly), last.Format(time.DateOnly)
-			added, err := s.enqueue(ctx, tx, topicID, e.venueID, scope, epoch)
-			if err != nil {
-				return 0, err
+			if o.Mode == "incremental" && (e.source == "pubmed" || e.kind == "feed") {
+				epoch = to.Format(time.DateOnly)
 			}
-			if added {
-				created++
-			}
+			add(e.venueID, scope, epoch)
 			start = last.AddDate(0, 0, 1)
 		}
+	}
+	created, err := s.enqueueWindows(ctx, tx, topicID, windows)
+	if err != nil {
+		return 0, err
 	}
 	return created, tx.Commit()
 }
 
-func (s *Store) enqueue(ctx context.Context, tx *sql.Tx, topicID int64, venueID sql.NullInt64, scope collect.Scope, epoch string) (bool, error) {
-	var id int64
-	err := tx.QueryRowContext(ctx, `INSERT INTO crawl_checkpoints (id,topic_id,source,path_kind,selector,mode,window_from,window_to,topic_since,venue_id,basis,refresh_epoch)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,nullif($12,'')::date)
- ON CONFLICT(topic_id,source,path_kind,selector,mode,window_from,window_to,topic_since) DO NOTHING RETURNING id`,
-		s.IDs.Generate().Int64(), topicID, scope.Source, scope.Kind, scope.Selector, scope.Mode, scope.From, scope.To, scope.TopicSince, venueID, scope.Basis, epoch).Scan(&id)
-	if err == nil {
-		_, err = tx.ExecContext(ctx, "INSERT INTO jobs(id,checkpoint_id) VALUES($1,$2)", s.IDs.Generate().Int64(), id)
-		return err == nil, err
+type plannedWindow struct {
+	collect.Scope
+	ID, Job, Venue int64
+	Epoch          string
+}
+
+func (s *Store) newWindow(venue sql.NullInt64, scope collect.Scope, epoch string) plannedWindow {
+	return plannedWindow{Scope: scope, ID: s.IDs.Generate().Int64(), Job: s.IDs.Generate().Int64(), Venue: venue.Int64, Epoch: epoch}
+}
+
+// Insert all checkpoints and their jobs in the planner's transaction. The second statement
+// locks completed jobs before rewinding them for a later refresh.
+func (s *Store) enqueueWindows(ctx context.Context, tx *sql.Tx, topic int64, windows []plannedWindow) (int, error) {
+	const incoming = `WITH incoming AS (SELECT * FROM jsonb_to_recordset($1::jsonb) AS r(
+		"ID" bigint,"Job" bigint,"Venue" bigint,"Source" text,"Kind" text,"Selector" text,"Mode" text,
+		"From" date,"To" date,"TopicSince" date,"Basis" text,"Epoch" text)), `
+	const insert = incoming + `added AS (INSERT INTO crawl_checkpoints(id,topic_id,source,path_kind,selector,mode,window_from,window_to,topic_since,venue_id,basis,refresh_epoch)
+		SELECT "ID",$2,"Source","Kind","Selector","Mode","From","To","TopicSince",nullif("Venue",0),"Basis",nullif("Epoch",'')::date FROM incoming
+		ON CONFLICT(topic_id,source,path_kind,selector,mode,window_from,window_to,topic_since) DO NOTHING RETURNING id)
+		INSERT INTO jobs(id,checkpoint_id) SELECT i."Job",a.id FROM incoming i JOIN added a ON a.id=i."ID"`
+	const refresh = incoming + `due AS (SELECT c.id,i."Epoch"::date epoch,i."Basis" basis FROM incoming i
+		JOIN crawl_checkpoints c ON (c.topic_id,c.source,c.path_kind,c.selector,c.mode,c.window_from,c.window_to,c.topic_since)
+			=($2,i."Source",i."Kind",i."Selector",i."Mode",i."From",i."To",i."TopicSince")
+		JOIN jobs j ON j.checkpoint_id=c.id WHERE j.status='done' AND nullif(i."Epoch",'')::date>coalesce(c.refresh_epoch,'-infinity')
+		ORDER BY c.id FOR UPDATE OF j,c),
+		reset AS (UPDATE crawl_checkpoints c SET refresh_epoch=d.epoch,basis=d.basis,cursor_value='',pages=0,records=0,last_page_digest=NULL,bypass_shared=false
+			FROM due d WHERE c.id=d.id RETURNING c.id),
+		discarded AS (DELETE FROM shared_crawl_pages p USING reset WHERE p.checkpoint_id=reset.id)
+		UPDATE jobs SET status='queued',run_after=now(),attempts=0,last_error='' FROM reset WHERE checkpoint_id=reset.id`
+	created := 0
+	for len(windows) > 0 {
+		n := min(1000, len(windows))
+		batch := windows[:n]
+		windows = windows[n:]
+		b, err := json.Marshal(batch)
+		if err != nil {
+			return 0, err
+		}
+		statements := []string{insert}
+		for _, w := range batch {
+			if w.Epoch != "" {
+				statements = append(statements, refresh)
+				break
+			}
+		}
+		for _, q := range statements {
+			res, err := tx.ExecContext(ctx, q, string(b), topic)
+			if err != nil {
+				return 0, err
+			}
+			count, err := res.RowsAffected()
+			if err != nil {
+				return 0, err
+			}
+			created += int(count)
+		}
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	if epoch == "" {
-		return false, nil
-	}
-	// A plan never rewinds a paused or running page, or an upstream-imposed cooldown.
-	err = tx.QueryRowContext(ctx, `SELECT c.id FROM crawl_checkpoints c JOIN jobs j ON j.checkpoint_id=c.id WHERE
- (c.topic_id,c.source,c.path_kind,c.selector,c.mode,c.window_from,c.window_to,c.topic_since)=($1,$2,$3,$4,$5,$6,$7,$8)
- AND j.status='done' AND (c.refresh_epoch IS NULL OR c.refresh_epoch<$9::date) FOR UPDATE OF j,c`,
-		topicID, scope.Source, scope.Kind, scope.Selector, scope.Mode, scope.From, scope.To, scope.TopicSince, epoch).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE crawl_checkpoints SET refresh_epoch=$2,basis=$3,cursor_value='',pages=0,records=0,last_page_digest=NULL WHERE id=$1`, id, epoch, scope.Basis); err != nil {
-		return false, err
-	}
-	_, err = tx.ExecContext(ctx, "UPDATE jobs SET status='queued',run_after=now(),attempts=0,last_error='' WHERE checkpoint_id=$1", id)
-	return err == nil, err
+	return created, nil
 }

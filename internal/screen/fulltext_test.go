@@ -34,6 +34,24 @@ func TestArticleStartsAtACompleteSection(t *testing.T) {
 		}
 	}
 }
+func TestArticleReuseLicense(t *testing.T) {
+	for _, tc := range []struct {
+		permissions string
+		want        bool
+	}{
+		{`<license xlink:href="https://creativecommons.org/licenses/by/4.0/"/>`, true},
+		{`<license><ali:license_ref>https://creativecommons.org/licenses/by-sa/4.0/</ali:license_ref></license>`, true},
+		{`<license xlink:href="https://creativecommons.org/licenses/by-nc-nd/4.0/"/>`, false},
+		{"", false},
+	} {
+		xml := `<article xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:ali="http://www.niso.org/schemas/ali/1.0/"><front><article-meta><permissions>` +
+			tc.permissions + `</permissions></article-meta></front><body><p>https://creativecommons.org/licenses/by/4.0/</p></body></article>`
+		if got := licensedArticle([]byte(xml)); got != tc.want {
+			t.Errorf("论文许可 %q = %v，期望 %v", tc.permissions, got, tc.want)
+		}
+	}
+}
+
 func TestOpenACLFulltext(t *testing.T) {
 	id := os.Getenv("GLEAN_TEST_ACL_FULLTEXT")
 	if id == "" {

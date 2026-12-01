@@ -93,6 +93,12 @@ func TestSideVenuesAndUnregisteredConflicts(t *testing.T) {
 		{"ACL", "TACL", "ACL", "会议 · CCF A", true},
 		{"External Journal", "Other Journal", "External Journal", special, true},
 		{"External Journal", "EXTERNAL-JOURNAL", "External Journal", special, false},
+		{"The Lancet", "Lancet (London, England)", "Lancet (London, England)", special, false},
+		{"The BMJ", "BMJ (Clinical research ed.)", "BMJ (Clinical research ed.)", special, false},
+		{"Critical Care", "Critical care (London, England)", "Critical care (London, England)", special, false},
+		{"Cell Host and Microbe", "Cell host & microbe", "Cell host & microbe", special, false},
+		{"0360-1315", "Computers & Education", "Computers & Education", special, false},
+		{"0168-1699", "Computers and Electronics in Agriculture", "Computers and Electronics in Agriculture", special, false},
 	} {
 		id := i + 1
 		execSQL(t, s.DB, "INSERT INTO papers(id) VALUES($1)", id)
@@ -112,6 +118,29 @@ func TestSideVenuesAndUnregisteredConflicts(t *testing.T) {
 			t.Errorf("%s / %s 得到 %s、%s、冲突 %t，错误 %v", tc.venue, tc.other, canonical, scope, conflict, err)
 		}
 	}
+}
+
+func TestRevisedPreprintDatesAcrossSources(t *testing.T) {
+	s := testStore(t)
+	for i, source := range []string{"biorxiv", "medrxiv"} {
+		pid := i + 1
+		execSQL(t, s.DB, "INSERT INTO papers(id) VALUES($1)", pid)
+		execSQL(t, s.DB, `INSERT INTO source_observations(id,paper_id,source,source_key,link,fields,version,source_rank,raw,raw_digest)
+			SELECT $1::bigint*10+n,$1,src,$1::text,'',jsonb_build_object('published',posted,'preprint_date',posted),ver,1,'{}',digest::bytea
+			FROM (VALUES (1,$2::text,'v1','2025-04-01','a'),(2,$2,'v2','2025-04-15','b'),(3,'crossref','','2025-04-01','c')) v(n,src,ver,posted,digest)`, pid, source)
+		execSQL(t, s.DB, "SELECT glean_refresh_paper($1)", pid)
+		var date, revision string
+		var conflict bool
+		err := s.DB.QueryRow(`SELECT fields->>'preprint_date',has_field_conflict,
+			(SELECT fields->>'preprint_date' FROM source_observations WHERE paper_id=$1 AND version='v2') FROM papers WHERE id=$1`, pid).Scan(&date, &conflict, &revision)
+		if err != nil || date != "2025-04-01" || revision != "2025-04-15" || conflict {
+			t.Fatal(source, date, revision, conflict, err)
+		}
+		execSQL(t, s.DB, `UPDATE source_observations SET fields=fields||'{"preprint_date":"2025-03-28"}'
+			WHERE paper_id=$1 AND source='crossref'`, pid)
+		execSQL(t, s.DB, "SELECT glean_refresh_paper($1)", pid)
+	}
+	countSQL(t, s.DB, "SELECT count(*) FROM papers WHERE conflict_fields=ARRAY['preprint_date']", 2)
 }
 
 func TestSiblingCountsAndTranslatedTitle(t *testing.T) {

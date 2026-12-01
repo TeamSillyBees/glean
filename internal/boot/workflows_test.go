@@ -41,7 +41,7 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 	execSQL(t, s.DB, `UPDATE papers SET has_field_conflict=true,conflict_fields=ARRAY['online_date'] WHERE title='relevant'`)
 	var raw []byte
 	var schema catalog.Schema
-	if err = s.DB.QueryRow("SELECT facet_schema FROM topics LIMIT 1").Scan(&raw); err != nil {
+	if err = s.DB.QueryRow("SELECT facet_schema FROM topics WHERE slug=$1", store.DefaultTopic).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if err = json.Unmarshal(raw, &schema); err != nil {
@@ -166,6 +166,16 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 		return cookies[0]
 	}
 	reader, admin := login("reader", "reader"), login("admin", "maintainer")
+	newTopic := map[string]any{"slug": "imaging-lab", "name": "影像研究", "schema": schema, "from": "2025-01-01", "threshold": 0.95}
+	request("POST", "/api/topics", newTopic, reader, 403)
+	request("POST", "/api/topics", newTopic, admin, 200)
+	request("POST", "/api/topics", newTopic, admin, 409)
+	newTopic["slug"] = "invalid/name"
+	request("POST", "/api/topics", newTopic, admin, 400)
+	newTopic["slug"], newTopic["schema"] = "another", catalog.Schema{}
+	request("POST", "/api/topics", newTopic, admin, 400)
+	countSQL(t, s.DB, "SELECT count(*) FROM topics WHERE slug='imaging-lab'", 1)
+	countSQL(t, s.DB, "SELECT count(*) FROM topics WHERE slug IN ('invalid/name','another')", 0)
 	path := fmt.Sprintf("/api/papers/%d/decision", id)
 	request("POST", path, store.Decision{Adopt: true}, nil, 401)
 	request("POST", path, store.Decision{Adopt: true}, reader, 403)
@@ -178,6 +188,12 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 		t.Fatal("人工修改或来源原值丢失", e)
 	}
 	data := store.Personal{Papers: []store.Reading{{Paper: strconv.FormatInt(id, 10), Reading: "已读", Tags: []string{"再读"}, Updated: time.Now().UTC()}}, Views: []store.SavedView{{Name: "组合", Filters: filter, Updated: time.Now().UTC()}}}
+	invalid := store.Personal{Papers: data.Papers, Views: append(slices.Clone(data.Views), store.SavedView{Topic: "missing-topic", Name: "旧主题", Updated: time.Now().UTC()})}
+	if b := request("POST", "/api/personal", invalid, reader, 400); !strings.Contains(string(b), "主题不存在") {
+		t.Fatal("未知主题未返回可识别的输入错误")
+	}
+	countSQL(t, s.DB, "SELECT count(*) FROM user_paper_states", 0)
+	countSQL(t, s.DB, "SELECT count(*) FROM user_saved_views", 0)
 	request("POST", "/api/personal", data, reader, 200)
 	data.Papers[0].Reading = "未读"
 	data.Papers[0].Updated = data.Papers[0].Updated.Add(-time.Hour)

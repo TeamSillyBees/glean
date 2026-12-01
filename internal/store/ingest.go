@@ -9,7 +9,7 @@ import (
 	"github.com/teamsillybees/glean/internal/collect"
 )
 
-func (s *Store) ingest(ctx context.Context, tx *sql.Tx, j *Job, r collect.Record) error {
+func (s *Store) ingest(ctx context.Context, tx *sql.Tx, j *Job, r collect.Record) (int64, error) {
 	kinds, values := make([]string, len(r.IDs)), make([]string, len(r.IDs))
 	for i, id := range r.IDs {
 		kinds[i], values[i] = id.Type, id.Value
@@ -21,9 +21,9 @@ func (s *Store) ingest(ctx context.Context, tx *sql.Tx, j *Job, r collect.Record
 			ON (i.id_type,i.id_value)=(n.kind,n.val)),
 		all_ids AS (SELECT * FROM incoming UNION SELECT id_type,id_value FROM paper_identifiers JOIN owners USING (paper_id))
 		SELECT ARRAY(SELECT paper_id FROM owners ORDER BY paper_id),
-			EXISTS (SELECT FROM all_ids GROUP BY kind HAVING count(*)>1)`, pq.Array(kinds), pq.Array(values)).Scan(&owners, &conflict)
+			EXISTS (SELECT FROM all_ids WHERE kind NOT IN ('history','epmc') GROUP BY kind HAVING count(*)>1)`, pq.Array(kinds), pq.Array(values)).Scan(&owners, &conflict)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var paper sql.NullInt64
 	issue := ""
@@ -35,7 +35,7 @@ func (s *Store) ingest(ctx context.Context, tx *sql.Tx, j *Job, r collect.Record
 			GROUP BY topic_id HAVING count(DISTINCT inclusion_status) FILTER (WHERE inclusion_status<>'待核实')>1
 			OR count(DISTINCT facet_tags) FILTER (WHERE cardinality(facet_tags)>0)>1)`, owners).Scan(&different)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if different {
 			issue = "现有主题分类不同，归并前需核对"
@@ -46,13 +46,13 @@ func (s *Store) ingest(ctx context.Context, tx *sql.Tx, j *Job, r collect.Record
 		if len(owners) == 0 {
 			paper.Int64 = s.IDs.Generate().Int64()
 			if _, err = tx.ExecContext(ctx, "INSERT INTO papers (id) VALUES ($1)", paper.Int64); err != nil {
-				return err
+				return 0, err
 			}
 		} else {
 			paper.Int64 = owners[0]
 			for _, other := range owners[1:] {
 				if err = joinPapers(ctx, tx, paper.Int64, other); err != nil {
-					return err
+					return 0, err
 				}
 			}
 		}
@@ -68,19 +68,19 @@ func (s *Store) ingest(ctx context.Context, tx *sql.Tx, j *Job, r collect.Record
 			WHERE id IN (SELECT paper_id FROM linked UNION SELECT $3 WHERE EXISTS(SELECT FROM linked))`,
 			pq.Array(kinds), pq.Array(values), paper.Int64, j.Scope.Source != "history")
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 	rank := 2
 	switch j.Scope.Source {
-	case "crossref", "acl", "openreview", "arxiv", "pubmed":
+	case "crossref", "acl", "openreview", "arxiv", "pubmed", "biorxiv", "medrxiv":
 		rank = 1
 	case "history":
 		rank = 9
 	}
 	fields, err := json.Marshal(r.Bibliography)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	observedIDs := map[string]string{}
 	for _, id := range r.IDs {
@@ -96,44 +96,44 @@ func (s *Store) ingest(ctx context.Context, tx *sql.Tx, j *Job, r collect.Record
 		fields=excluded.fields,source_rank=excluded.source_rank,observed_ids=excluded.observed_ids RETURNING id`, s.IDs.Generate().Int64(),
 		paper, j.Scope.Source, r.Key, r.URL, string(fields), r.Version, rank, string(r.Raw), issue, string(observed)).Scan(&observation)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO crawl_hits VALUES ($1,$2) ON CONFLICT DO NOTHING`, j.CheckpointID, observation); err != nil {
-		return err
+		return 0, err
 	}
 	if !paper.Valid {
-		return nil
+		return observation, nil
 	}
 	if r.Version != "" {
 		if _, err = tx.ExecContext(ctx, `UPDATE papers SET changed_at=clock_timestamp() WHERE id=$1 AND
   EXISTS(SELECT FROM source_observations WHERE paper_id=$1 AND version<>'' AND version<>$2)
   AND NOT EXISTS(SELECT FROM paper_versions WHERE paper_id=$1 AND version=$2)`, paper.Int64, r.Version); err != nil {
-			return err
+			return 0, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO paper_versions VALUES($1,$2) ON CONFLICT DO NOTHING`, paper.Int64, r.Version); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	for _, rel := range r.Relations {
 		res, relErr := tx.ExecContext(ctx, `INSERT INTO paper_relations VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
 			paper.Int64, rel.Kind, rel.Target.Type, rel.Target.Value)
 		if relErr != nil {
-			return relErr
+			return 0, relErr
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
 			if _, err = tx.ExecContext(ctx, `WITH target AS (SELECT paper_id FROM paper_identifiers
 				WHERE id_type=$2 AND id_value=$3 AND paper_id<>$1)
 				UPDATE papers SET changed_at=clock_timestamp() WHERE EXISTS(SELECT FROM target)
 				AND (id=$1 OR id IN (SELECT paper_id FROM target))`, paper.Int64, rel.Target.Type, rel.Target.Value); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO topic_memberships(topic_id,paper_id,discovery_mode) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", j.TopicID, paper.Int64, j.Scope.Mode); err != nil {
-		return err
+		return 0, err
 	}
 	_, err = tx.ExecContext(ctx, "SELECT glean_ingest_refresh($1)", paper.Int64)
-	return err
+	return observation, err
 }
 
 // A later observation may explicitly connect two previously disjoint sets of identifiers.
@@ -156,6 +156,8 @@ func joinPapers(ctx context.Context, tx *sql.Tx, keep, other int64) error {
 		`UPDATE screening_evaluations SET paper_id=$1 WHERE paper_id=$2`,
 		`INSERT INTO adjudication_cards SELECT topic_id,$1,recommendation,resolved FROM adjudication_cards WHERE paper_id=$2 ON CONFLICT DO NOTHING`,
 		`UPDATE adjudication_cards a SET resolved=true FROM topic_memberships m WHERE (a.topic_id,a.paper_id)=(m.topic_id,m.paper_id) AND m.paper_id=$1 AND m.manual AND $1<>$2`,
+		`UPDATE screening_jobs j SET status='done',claim=NULL FROM topic_memberships m WHERE
+			(j.topic_id,j.paper_id)=(m.topic_id,m.paper_id) AND m.paper_id=$1 AND m.manual AND $1<>$2`,
 		`INSERT INTO user_paper_states SELECT user_id,$1,reading,tags,updated_at FROM user_paper_states WHERE paper_id=$2
            ON CONFLICT(user_id,paper_id) DO UPDATE SET reading=excluded.reading,tags=excluded.tags,updated_at=excluded.updated_at WHERE user_paper_states.updated_at<excluded.updated_at`,
 		`UPDATE paper_identifiers SET paper_id=$1 WHERE paper_id=$2`,

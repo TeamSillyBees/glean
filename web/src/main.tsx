@@ -12,6 +12,9 @@ import {
   emptyPersonal,
   localData,
   topicSlug,
+  openTopic,
+  topicFilters,
+  rememberFilters,
   type Filter,
   type Topic,
   type User,
@@ -36,6 +39,10 @@ const sortNames: Record<string, string> = {
   changes: "版本变化",
 };
 function App() {
+  const topics = useQuery({
+    queryKey: ["topics"],
+    queryFn: ({ signal }) => api<{slug:string;name:string}[]>("topics",undefined,signal),
+  });
   const [lastVisit] = useState(
     () => localStorage.getItem("glean.lastVisit." + topicSlug) || "",
   );
@@ -54,11 +61,14 @@ function App() {
   const [guest, setGuest] = useState(localData),
     [account, setAccount] = useState<Personal>(emptyPersonal),
     [merge, setMerge] = useState(false),
+    [mergeError, setMergeError] = useState(""),
     [login, setLogin] = useState(false);
+  const [initialFilters] = useState(topicFilters);
   const [route, navigate] = useState(location.hash),
-    [filter, setFilter] = useState<Filter>({ sort: "published" }),
+    [filter, setFilter] = useState<Filter>(initialFilters.filter),
     [queryText, setQueryText] = useState(filter.q),
-    [history, setHistory] = useState<Filter[]>([]);
+    [history, setHistory] = useState<Filter[]>(initialFilters.history);
+  useEffect(() => { rememberFilters(filter,history); }, [filter,history]);
   const typing = useRef(false);
   const resultCount = useRef<HTMLDivElement>(null);
   function change(next: Filter, editingQuery = false) {
@@ -84,6 +94,7 @@ function App() {
   const owner = useRef(""),
     place = useRef({ y: 0, anchor: "", route: "" });
   const personal = user ? account : guest;
+  const views = personal.views.filter((v) => (v.topic || "llm-agent") === topicSlug);
   const paper = route.startsWith("#paper/") ? route.slice(7) : "",
     interrupted = route === "#coverage/interrupted",
     coverage = route === "#coverage" || interrupted,
@@ -130,6 +141,7 @@ function App() {
     owner.current = user?.id || "";
     let live = true;
     setAccount(emptyPersonal());
+    setMergeError("");
     if (user)
       api<Personal>("personal")
         .then((p) => {
@@ -190,7 +202,7 @@ function App() {
           ],
           views: [
             ...old.views.filter(
-              (x) => !part.views.some((y) => x.name === y.name),
+              (x) => !part.views.some((y) => x.name === y.name && (x.topic || "llm-agent") === (y.topic || "llm-agent")),
             ),
             ...part.views,
           ],
@@ -204,6 +216,7 @@ function App() {
   }
   async function mergeLocal() {
     setSaving(true);
+    setMergeError("");
     try {
       await persist(localData());
       localStorage.removeItem("glean.personal.v1");
@@ -211,7 +224,7 @@ function App() {
       setMerge(false);
       msg("已将本机记录合并到账号");
     } catch (e) {
-      msg((e as Error).message);
+      setMergeError((e as Error).message);
     } finally {
       setSaving(false);
     }
@@ -274,6 +287,22 @@ function App() {
         <a className="brand" href="#" aria-label="Glean 首页">
           <i aria-hidden="true">▤</i>Glean
         </a>
+        {topics.data && (
+          <label className="topic-switch">
+            <span>研究主题</span>
+            <select value={topicSlug} onChange={(e) => openTopic(e.target.value)}
+              ref={(node) => {
+                if (node && sessionStorage.getItem("glean.focusTopic") === topicSlug) {
+                  node.focus({preventScroll:true});
+                  sessionStorage.removeItem("glean.focusTopic");
+                }
+              }}>
+              {!topics.data.some((t) => t.slug === topicSlug) && <option value={topicSlug}>选择主题</option>}
+              {topics.data.map((t) => <option key={t.slug} value={t.slug}>{t.name}</option>)}
+            </select>
+          </label>
+        )}
+        {topics.isError && <button onClick={() => void topics.refetch()}>重新读取主题列表</button>}
         <nav aria-label="主导航">
           <a className={home || paper ? "active" : ""} href="#">
             论文工作台
@@ -340,7 +369,7 @@ function App() {
                   aria-label="打开已保存的视图"
                   value=""
                   onChange={(e) => {
-                    const v = personal.views.find(
+                    const v = views.find(
                       (x) => x.name === e.target.value,
                     );
                     if (v) {
@@ -352,8 +381,8 @@ function App() {
                     }
                   }}
                 >
-                  <option value="">我的视图（{personal.views.length}）</option>
-                  {personal.views.map((v) => (
+                  <option value="">本主题的视图（{views.length}）</option>
+                  {views.map((v) => (
                     <option key={v.name}>{v.name}</option>
                   ))}
                 </select>
@@ -549,7 +578,7 @@ function App() {
           )}
           {refs &&
             (user?.role === "maintainer" ? (
-              <References filters={filter} />
+              <References filters={filter} topic={topic} />
             ) : (
               <main className="wide">
                 <h1>参照书目查漏</h1>
@@ -591,6 +620,7 @@ function App() {
                   views: [
                     {
                       name,
+                      topic:topicSlug,
                       filters: filter,
                       updated: new Date().toISOString(),
                     },
@@ -609,7 +639,7 @@ function App() {
               视图名称
               <input name="name" autoFocus required maxLength={100} />
             </label>
-            <p>再次打开时会显示新采到的匹配论文。</p>
+            <p>视图保存在「{topic?.name}」，再次打开时会显示新采到的匹配论文。</p>
             <button disabled={saving} className="primary">
               保存视图
             </button>
@@ -628,6 +658,7 @@ function App() {
             本机有 {guest.papers.length} 篇阅读记录、{guest.views.length}{" "}
             个视图。同一条记录保留最近保存的版本。
           </p>
+          {mergeError && <p role="alert">{mergeError}</p>}
           <button className="primary" disabled={saving} onClick={mergeLocal}>
             合并到账号
           </button>

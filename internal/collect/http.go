@@ -51,6 +51,8 @@ func Registry(c Config) map[string]Source {
 		"acl":             &adapter{c, "https://raw.githubusercontent.com/acl-org/acl-anthology/master/data/xml", acl},
 		"pubmed":          &adapter{c, "https://eutils.ncbi.nlm.nih.gov/entrez/eutils", pubmed},
 		"europepmc":       &adapter{c, "https://www.ebi.ac.uk/europepmc/webservices/rest/search", europePMC},
+		"biorxiv":         &adapter{c, "https://api.biorxiv.org/details", rxiv},
+		"medrxiv":         &adapter{c, "https://api.biorxiv.org/details", rxiv},
 		"unpaywall":       &adapter{c, "https://api.unpaywall.org/v2", unpaywall},
 		"arxiv":           &adapter{c, "https://export.arxiv.org/api/query", arxiv},
 	}

@@ -16,16 +16,18 @@ import (
 )
 
 type Work struct {
-	TopicID, PaperID, Lease int64
-	Stage, Mode, TopicName  string
-	Conflict, Target        bool
-	ConflictFields          []string
-	Threshold               float64
-	Schema                  catalog.Schema
-	Fields                  collect.Bibliography
-	Links                   []string
-	IDs                     map[string]string
-	Previous                catalog.Verdict
+	TopicID, PaperID, Lease                 int64
+	Stage, Mode, TopicName, TopicSlug, Rule string
+	Conflict, Target                        bool
+	ConflictFields                          []string
+	Threshold                               float64
+	Schema                                  catalog.Schema
+	Fields                                  collect.Bibliography
+	Venue                                   json.RawMessage
+	Links                                   []string
+	OpenLinks                               []string
+	IDs                                     map[string]string
+	Previous                                catalog.Verdict
 }
 type Worker struct {
 	Store  *store.Store
@@ -42,13 +44,20 @@ func (w Worker) claim(ctx context.Context, mode string) (*Work, error) {
       ORDER BY j.available_at,j.paper_id FOR UPDATE OF j SKIP LOCKED LIMIT 1
     ), claimed AS (UPDATE screening_jobs j SET status='running',claim=$2,available_at=now()+interval '6 minutes'
       FROM pick WHERE (j.topic_id,j.paper_id)=(pick.topic_id,pick.paper_id) RETURNING j.*)
-    SELECT t.id,p.id,c.stage,m.discovery_mode,t.name,p.has_field_conflict,t.jev_threshold,t.facet_schema,p.fields,
+    SELECT t.id,p.id,c.stage,m.discovery_mode,t.name,t.slug,t.screening_rule,p.has_field_conflict,t.jev_threshold,t.facet_schema,p.fields,
       ARRAY(SELECT DISTINCT link FROM source_observations WHERE paper_id=p.id AND link<>''),
+      copies.open_urls,
+      jsonb_strip_nulls(jsonb_build_object('name',p.canonical_venue,'ccf',v.ccf,'jif',v.jif,'year',v.metric_year,'source',v.metric_source)),
       coalesce((SELECT jsonb_object_agg(id_type,id_value) FROM paper_identifiers WHERE paper_id=p.id),'{}'),
       EXISTS(SELECT FROM crawl_hits h JOIN crawl_checkpoints k ON k.id=h.checkpoint_id JOIN source_observations o ON h.observation_id=o.id
           WHERE k.topic_id=t.id AND o.paper_id=p.id AND k.path_kind IN ('volume','issn')),m.machine,p.conflict_fields
-    FROM claimed c JOIN topics t ON t.id=c.topic_id JOIN papers p ON p.id=c.paper_id JOIN topic_memberships m USING(topic_id,paper_id)`, mode, a.Lease).
-		Scan(&a.TopicID, &a.PaperID, &a.Stage, &a.Mode, &a.TopicName, &a.Conflict, &a.Threshold, &schema, &fields, pq.Array(&a.Links), &ids, &a.Target, &previous, pq.Array(&a.ConflictFields))
+    FROM claimed c JOIN topics t ON t.id=c.topic_id JOIN papers p ON p.id=c.paper_id JOIN topic_memberships m USING(topic_id,paper_id)
+    LEFT JOIN venues v ON v.name=p.canonical_venue
+    CROSS JOIN LATERAL (WITH latest AS (
+        SELECT DISTINCT ON(source,source_key) fields FROM source_observations WHERE paper_id=p.id
+        ORDER BY source,source_key,CASE WHEN version ~ '^v[0-9]{1,8}$' THEN substring(version,2)::int END DESC NULLS LAST,fetched_at DESC,id DESC)
+        SELECT ARRAY(SELECT DISTINCT fields->>'open_url' FROM latest WHERE fields->>'open_url'<>'' AND glean_public_license(fields->>'license')) open_urls) copies`, mode, a.Lease).
+		Scan(&a.TopicID, &a.PaperID, &a.Stage, &a.Mode, &a.TopicName, &a.TopicSlug, &a.Rule, &a.Conflict, &a.Threshold, &schema, &fields, pq.Array(&a.Links), pq.Array(&a.OpenLinks), &a.Venue, &ids, &a.Target, &previous, pq.Array(&a.ConflictFields))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -182,12 +191,12 @@ func (w Worker) process(ctx context.Context, a *Work) error {
 		reason := "学科未排除，进入初筛"
 		if a.Target {
 			reason = "已配置载体整卷或 ISSN，进入初筛"
-		} else if outsideDiscipline(a.Fields.Categories) {
+		} else if a.TopicSlug == store.DefaultTopic && outsideDiscipline(a.Fields.Categories) {
 			v := a.Schema.Pending("明确非主题")
 			v.Depth = "仅题录"
 			return w.save(ctx, a, "done", "学科分流", map[string]any{"categories": a.Fields.Categories, "reason": "全部学科属于主题以外的物理学分支"}, &v)
 		}
-		return w.save(ctx, a, "L2", "学科分流", map[string]string{"reason": reason}, nil)
+		return w.save(ctx, a, "L2", "学科分流", map[string]any{"reason": reason, "categories": a.Fields.Categories}, nil)
 	}
 	var full string
 	var err error

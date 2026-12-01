@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/teamsillybees/glean/internal/collect"
 )
 
 var ErrNoText = errors.New("公开正文不可用")
@@ -181,21 +183,15 @@ func OpenText(ctx context.Context, w Work) (string, error) {
 	// Leave time in the screening lease for the model call after checking alternate copies.
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	var links []string
-	if id := w.IDs["pmcid"]; id != "" {
-		links = append(links, "https://www.ebi.ac.uk/europepmc/webservices/rest/"+url.PathEscape(id)+"/fullTextXML")
-	}
+	links := w.OpenLinks
 	if id := w.IDs["arxiv"]; id != "" {
 		links = append(links, "https://arxiv.org/html/"+url.PathEscape(id), "https://arxiv.org/pdf/"+url.PathEscape(id))
 	}
 	if id := w.IDs["acl"]; id != "" {
 		links = append(links, "https://aclanthology.org/"+url.PathEscape(id)+".pdf")
 	}
-	if w.Fields.OpenURL != "" {
-		links = append(links, w.Fields.OpenURL)
-	}
 	var temporary error
-	try := func(link string) string {
+	try := func(link string, checkPMC bool) string {
 		b, e := retrieve(ctx, link)
 		if e != nil {
 			if !errors.Is(e, ErrNoText) {
@@ -203,10 +199,18 @@ func OpenText(ctx context.Context, w Work) (string, error) {
 			}
 			return ""
 		}
+		if checkPMC && !licensedArticle(b) {
+			return ""
+		}
 		return articleText(ctx, b)
 	}
+	if id := w.IDs["pmcid"]; id != "" {
+		if t := try("https://www.ebi.ac.uk/europepmc/webservices/rest/"+url.PathEscape(id)+"/fullTextXML", true); t != "" {
+			return t, nil
+		}
+	}
 	for _, link := range links {
-		if text := try(link); text != "" {
+		if text := try(link, false); text != "" {
 			return text, nil
 		}
 	}
@@ -215,11 +219,12 @@ func OpenText(ctx context.Context, w Work) (string, error) {
 		if e == nil {
 			var r struct {
 				Best *struct {
-					PDF string `json:"url_for_pdf"`
+					PDF     string `json:"url_for_pdf"`
+					License string `json:"license"`
 				} `json:"best_oa_location"`
 			}
-			if json.Unmarshal(b, &r) == nil && r.Best != nil && r.Best.PDF != "" {
-				if t := try(r.Best.PDF); t != "" {
+			if json.Unmarshal(b, &r) == nil && r.Best != nil && r.Best.PDF != "" && collect.PublicLicense(r.Best.License) {
+				if t := try(r.Best.PDF, false); t != "" {
 					return t, nil
 				}
 			}
@@ -231,4 +236,24 @@ func OpenText(ctx context.Context, w Work) (string, error) {
 		return "", temporary
 	}
 	return "", ErrNoText
+}
+
+// A PMCID identifies a record, not a reuse license. Read the article's own permissions.
+func licensedArticle(b []byte) bool {
+	var article struct {
+		XMLName  xml.Name `xml:"article"`
+		Licenses []struct {
+			Href string `xml:"href,attr"`
+			Ref  string `xml:"license_ref"`
+		} `xml:"front>article-meta>permissions>license"`
+	}
+	if xml.Unmarshal(b, &article) != nil {
+		return false
+	}
+	for _, l := range article.Licenses {
+		if collect.PublicLicense(l.Href) || collect.PublicLicense(strings.TrimSpace(l.Ref)) {
+			return true
+		}
+	}
+	return false
 }

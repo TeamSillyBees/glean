@@ -21,6 +21,7 @@ export type Dimension = {
 };
 export type Topic = {
   name: string;
+  rule: string;
   from: string;
   threshold: number;
   statuses: string[];
@@ -34,7 +35,7 @@ export type Reading = {
   tags: string[];
   updated: string;
 };
-export type SavedView = { name: string; filters: Filter; updated: string };
+export type SavedView = { topic?: string; name: string; filters: Filter; updated: string };
 export type Personal = { papers: Reading[]; views: SavedView[] };
 export type Hit = {
   id: string;
@@ -119,6 +120,7 @@ export type Detail = {
     status: string;
     message: string;
     corrections: { field: string; value: unknown; reason: string }[];
+    routing: {at:string;reason:string;categories?:string[]}[];
   };
 };
 export type Checkpoint = {
@@ -193,6 +195,26 @@ export type Report = {
 export const emptyPersonal = (): Personal => ({ papers: [], views: [] });
 export const readings = ["未读", "在读", "已读", "已隐藏"];
 export const topicSlug = new URLSearchParams(location.search).get("topic") || "llm-agent";
+export const sourceNames = ["acl", "arxiv", "biorxiv", "crossref", "dblp", "europepmc", "medrxiv", "openalex", "openreview", "pubmed", "semanticscholar", "unpaywall"];
+export function openTopic(slug: string) {
+  const url = new URL(location.href);
+  url.searchParams.set("topic", slug);
+  if (url.hash.startsWith("#paper/")) url.hash = "";
+  sessionStorage.setItem("glean.focusTopic", slug);
+  location.assign(url.href);
+}
+
+const filterKey = "glean.filters." + topicSlug;
+export function topicFilters(): { filter: Filter; history: Filter[] } {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(filterKey) || "null");
+    if (saved?.filter && Array.isArray(saved.history)) return saved;
+  } catch { /* Use the default list when the tab's stored value is unreadable. */ }
+  return { filter: { sort: "published" }, history: [] };
+}
+export function rememberFilters(filter: Filter, history: Filter[]) {
+  sessionStorage.setItem(filterKey, JSON.stringify({ filter, history }));
+}
 export function localData(): Personal {
   try {
     const v = JSON.parse(localStorage.getItem("glean.personal.v1") || "null");

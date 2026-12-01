@@ -6,6 +6,7 @@ import {
   type Result,
   type Personal,
   readings,
+  sourceNames,
 } from "./data";
 type Props = {
   value: Filter;
@@ -87,18 +88,7 @@ export function Filters({
       "已读摘要",
       "仅题录",
     ]),
-    group("source", "书目来源", "显示独立来源收录情况。", [
-      "acl",
-      "arxiv",
-      "crossref",
-      "dblp",
-      "openalex",
-      "openreview",
-      "semanticscholar",
-      "pubmed",
-      "europepmc",
-      "unpaywall",
-    ]),
+    group("source", "书目来源", "显示独立来源收录情况。", sourceNames),
     group("evidence", "来源核对", "按收录来源数或同级来源的字段分歧筛选。", [
       "仅单源收录",
       "跨源信息待核",
@@ -115,8 +105,9 @@ export function Filters({
     key: d.key,
     label: d.label,
     help: d.description,
-    groups: d.groups || [
-      { label: "", options: (d.options || []).map((x) => x.value) },
+    groups: [
+      ...(d.options?.length ? [{ label: "", options: d.options.map((x) => x.value) }] : []),
+      ...(d.groups || []),
     ],
   }));
   function mark(

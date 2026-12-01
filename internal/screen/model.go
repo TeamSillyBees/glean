@@ -95,7 +95,7 @@ var errBudget = errors.New("本模式当日模型预算不足")
 var errRate = errors.New("等待模型调用间隔")
 
 func payload(w Work, p Provider, full string) ([]byte, error) {
-	state := map[string]any{"topic": w.TopicName, "schema": w.Schema, "bibliography": w.Fields, "links": w.Links, "conflict": w.Conflict, "conflict_fields": w.ConflictFields, "fulltext": full}
+	state := map[string]any{"topic": w.TopicName, "screening_rule": w.Rule, "schema": w.Schema, "bibliography": w.Fields, "venue": w.Venue, "links": w.Links, "conflict": w.Conflict, "conflict_fields": w.ConflictFields, "fulltext": full}
 	if w.Stage == "L2" {
 		return json.Marshal(map[string]any{"model": p.Model, "state": state, "questions": map[string]question{
 			"relevance":    {Type: "choice", Instructions: "按本主题判断相关性。题录信息不足时保留候选。", Criteria: choices},

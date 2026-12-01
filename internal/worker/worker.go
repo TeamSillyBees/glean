@@ -22,18 +22,22 @@ func (w Worker) Step(ctx context.Context, mode string) (bool, error) {
 	if err != nil || j == nil {
 		return false, err
 	}
-	source := w.Sources[j.Scope.Source]
-	if source == nil && j.Scope.Source != "history" {
-		return true, w.Store.Fail(ctx, j, collect.SourceError{Message: "来源未注册"}, 0)
-	}
 	var page collect.Page
 	var fetchErr error
-	if j.Scope.Source == "history" {
+	reused, err := w.Store.ReusePage(ctx, j)
+	if reused && err == nil {
+		return true, nil
+	}
+	if err == nil && j.Scope.Source == "history" {
 		page, fetchErr = w.Store.HistoryPage(ctx, j)
-	} else {
+	} else if err == nil {
+		source := w.Sources[j.Scope.Source]
+		if source == nil {
+			return true, w.Store.Fail(ctx, j, collect.SourceError{Message: "来源未注册"}, 0)
+		}
 		page, fetchErr = source.Fetch(ctx, j.Scope, j.Cursor)
 	}
-	if fetchErr == nil && ctx.Err() == nil {
+	if err == nil && fetchErr == nil && ctx.Err() == nil {
 		if j.Scope.Kind == "oai" {
 			page, err = w.Store.TrackedPreprints(ctx, j.TopicID, page)
 		}

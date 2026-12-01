@@ -92,12 +92,12 @@ func (c *Card) Valid() bool {
 }
 
 func (s Schema) Valid() bool {
-	if s.Version == "" || len(s.Dimensions) == 0 || len(s.Dimensions) > 20 {
+	if strings.TrimSpace(s.Version) == "" || len(s.Dimensions) == 0 || len(s.Dimensions) > 20 {
 		return false
 	}
-	keys := map[string]bool{}
+	keys := map[string]bool{"status": true, "publication": true, "scope": true, "venue": true, "track": true, "type": true, "depth": true, "source": true, "evidence": true, "reading": true, "tag": true}
 	for _, d := range s.Dimensions {
-		if d.Key == "" || strings.Contains(d.Key, ":") || keys[d.Key] || d.Label == "" || d.Description == "" || d.Pending == "" {
+		if strings.TrimSpace(d.Key) != d.Key || len(d.Key) > 80 || d.Key == "" || strings.Contains(d.Key, ":") || keys[d.Key] || strings.TrimSpace(d.Label) == "" || strings.TrimSpace(d.Description) == "" || d.Pending == "" {
 			return false
 		}
 		keys[d.Key] = true
@@ -106,7 +106,7 @@ func (s Schema) Valid() bool {
 			return false
 		}
 		for i, x := range values {
-			if x == "" || slices.Contains(values[:i], x) {
+			if strings.TrimSpace(x) == "" || len(x) > 500 || slices.Contains(values[:i], x) {
 				return false
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"github.com/teamsillybees/glean/internal/store"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -69,12 +70,30 @@ func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	return n, true
 }
 func workbench(mux *http.ServeMux, s *store.Store) {
+	mux.HandleFunc("GET /api/topics", func(w http.ResponseWriter, r *http.Request) {
+		rows, err := s.DB.QueryContext(r.Context(), "SELECT slug,name FROM topics ORDER BY id")
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		defer rows.Close()
+		list := []map[string]string{}
+		for rows.Next() {
+			var slug, name string
+			if err = rows.Scan(&slug, &name); err != nil {
+				respond(w, nil, err)
+				return
+			}
+			list = append(list, map[string]string{"slug": slug, "name": name})
+		}
+		respond(w, list, rows.Err())
+	})
 	mux.HandleFunc("GET /api/topic", func(w http.ResponseWriter, r *http.Request) {
 		var schema json.RawMessage
-		var name, from string
+		var name, from, rule string
 		var threshold float64
-		err := s.DB.QueryRowContext(r.Context(), "SELECT name,backfill_from::text,facet_schema,jev_threshold FROM topics WHERE slug=$1", requestTopic(r, "")).Scan(&name, &from, &schema, &threshold)
-		respond(w, map[string]any{"name": name, "from": from, "schema": schema, "threshold": threshold, "statuses": catalog.Statuses, "types": catalog.PaperTypes}, err)
+		err := s.DB.QueryRowContext(r.Context(), "SELECT name,backfill_from::text,facet_schema,jev_threshold,screening_rule FROM topics WHERE slug=$1", requestTopic(r, "")).Scan(&name, &from, &schema, &threshold, &rule)
+		respond(w, map[string]any{"name": name, "from": from, "schema": schema, "threshold": threshold, "rule": rule, "statuses": catalog.Statuses, "types": catalog.PaperTypes}, err)
 	})
 	mux.HandleFunc("POST /api/search", func(w http.ResponseWriter, r *http.Request) {
 		var b store.SearchRequest
@@ -134,16 +153,18 @@ func workbench(mux *http.ServeMux, s *store.Store) {
 		}
 		respond(w, true, e)
 	}))
-	mux.HandleFunc("POST /api/topic", access(s, "maintainer", func(w http.ResponseWriter, r *http.Request, _ store.User) {
+	topicConfig := access(s, "maintainer", func(w http.ResponseWriter, r *http.Request, _ store.User) {
 		var b struct {
-			From      string
-			Threshold float64
-			Schema    catalog.Schema
+			Slug, Name string
+			Rule       *string
+			From       string
+			Threshold  float64
+			Schema     catalog.Schema
 		}
 		if !decode(w, r, &b) {
 			return
 		}
-		if !b.Schema.Valid() || b.Threshold <= 0.5 || b.Threshold > 1 {
+		if !b.Schema.Valid() || b.Threshold <= 0.5 || b.Threshold > 1 || (b.Rule != nil && len(*b.Rule) > 4000) {
 			http.Error(w, "请检查维度选项和初筛阈值", 400)
 			return
 		}
@@ -153,7 +174,30 @@ func workbench(mux *http.ServeMux, s *store.Store) {
 		}
 		raw, _ := json.Marshal(b.Schema)
 		var id int64
-		err := s.DB.QueryRowContext(r.Context(), "UPDATE topics SET facet_schema=$1,jev_threshold=$2,backfill_from=$3 WHERE slug=$4 RETURNING id", string(raw), b.Threshold, b.From, requestTopic(r, "")).Scan(&id)
+		if r.URL.Path == "/api/topics" {
+			b.Name = strings.TrimSpace(b.Name)
+			if len(b.Slug) > 64 || !topicSlugPattern.MatchString(b.Slug) || b.Name == "" || len([]rune(b.Name)) > 100 {
+				http.Error(w, "请填写主题名称，标识使用小写字母、数字和单个连字符", 400)
+				return
+			}
+			err := s.DB.QueryRowContext(r.Context(), `INSERT INTO topics(id,slug,name,facet_schema,jev_threshold,backfill_from,screening_rule)
+				VALUES($1,$2,$3,$4,$5,$6,coalesce($7,'')) ON CONFLICT(slug) DO NOTHING RETURNING id`, s.IDs.Generate().Int64(), b.Slug, b.Name, string(raw), b.Threshold, b.From, b.Rule).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				http.Error(w, "主题标识已被使用", 409)
+				return
+			}
+			respond(w, map[string]string{"slug": b.Slug}, err)
+			return
+		}
+		if b.Slug != "" || b.Name != "" {
+			http.Error(w, "创建新主题请使用 /api/topics", 400)
+			return
+		}
+		err := s.DB.QueryRowContext(r.Context(), "UPDATE topics SET facet_schema=$1,jev_threshold=$2,backfill_from=$3,screening_rule=coalesce($5,screening_rule) WHERE slug=$4 RETURNING id", string(raw), b.Threshold, b.From, requestTopic(r, ""), b.Rule).Scan(&id)
 		respond(w, true, err)
-	}))
+	})
+	mux.HandleFunc("POST /api/topic", topicConfig)
+	mux.HandleFunc("POST /api/topics", topicConfig)
 }
+
+var topicSlugPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)

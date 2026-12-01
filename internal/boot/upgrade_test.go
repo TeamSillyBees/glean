@@ -57,6 +57,12 @@ func TestArchivedReferenceSetAndDenominator(t *testing.T) {
 		t.Fatal("默认起点分母错误", r.Totals, e)
 	}
 	countSQL(t, s.DB, "SELECT count(*) FROM papers", 0)
+	execSQL(t, s.DB, "UPDATE reference_items SET ids=ids-'issn'; UPDATE reference_sets SET archive_ids_loaded=false")
+	again, e := s.LoadHistorical(t.Context(), store.DefaultTopic)
+	if e != nil || again.ID != set.ID || again.Items != 4059 {
+		t.Fatal("已有历史书目未能在原参照集补全标识", e)
+	}
+	countSQL(t, s.DB, "SELECT count(*) FROM reference_items WHERE ids ? 'issn'", 252)
 }
 
 func TestUpgradeRechecksOpenConflictCard(t *testing.T) {

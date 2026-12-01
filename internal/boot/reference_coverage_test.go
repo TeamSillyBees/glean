@@ -1,8 +1,10 @@
 package boot_test
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/teamsillybees/glean/internal/collect"
 	"github.com/teamsillybees/glean/internal/store"
 )
 
@@ -24,8 +26,11 @@ func TestReferenceCoverageByTopicAndYear(t *testing.T) {
 		{Key: "arxiv-id", Title: "仅有预印本标识", IDs: map[string]string{"arxiv": "2501.12345"}, Year: 2025},
 		{Key: "arxiv-doi", Title: "仅有预印本 DOI", IDs: map[string]string{"doi": "10.48550/arXiv.2502.12345"}, Year: 2025},
 		{Key: "bio", Title: "生物预印本", Venue: "bioRxiv", Year: 2025},
+		{Key: "med", Title: "临床预印本", Link: "https://www.medrxiv.org/content/10.1101/123v1", Year: 2025},
+		{Key: "epmc-med", Title: "旧索引题名", Link: "https://europepmc.org/article/MED/42", Year: 2025},
+		{Key: "epmc-pmc", Title: "另一条旧索引题名", Link: "https://europepmc.org/article/PMC/PMC807", Year: 2025},
 	})
-	if err != nil || refs.Items != 10 {
+	if err != nil || refs.Items != 13 {
 		t.Fatal("独立书目导入", refs.Items, err)
 	}
 	add := func(id int, source, selector, from, to, status, last string) {
@@ -81,5 +86,45 @@ func TestReferenceCoverageByTopicAndYear(t *testing.T) {
 	r = reasons()
 	if r["query"] != "待查" || r["arxiv-id"] != "待查" || r["arxiv-doi"] != "待查" || r["bio"] != "载体清单未覆盖" {
 		t.Fatal("按本主题已启用的预印本来源区分查漏原因", r)
+	}
+	execSQL(t, s.DB, `INSERT INTO topic_sources(topic_id,source,path_kind,selector,update_clock)
+		VALUES(2,'biorxiv','feed','*','published'),(2,'medrxiv','feed','*','published')`)
+	if r := reasons(); r["bio"] != "待查" || r["med"] != "待查" {
+		t.Fatal("启用的生物医学预印本目录未纳入查漏", r)
+	}
+	add(16, "medrxiv", "*", "2025-04-01", "2025-04-01", "failed", "来源中断")
+	if r := reasons(); r["med"] != "采集中断待补" || r["bio"] != "待查" {
+		t.Fatal("预印本日期目录中断未显示", r)
+	}
+	execSQL(t, s.DB, "UPDATE jobs SET run_after=now()+interval '1 day' WHERE status='queued'")
+	if err = s.Change(ctx, "other", 16, "resume", false); err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.Claim(ctx, "backfill")
+	if err != nil || job == nil || job.ID != 16 {
+		t.Fatal("未取得 medRxiv 任务", err)
+	}
+	rec := collect.Record{Key: "10.1101/123", URL: "https://doi.org/10.1101/123", IDs: []collect.Identifier{{Type: "doi", Value: "10.1101/123"}},
+		Version: "v2", Bibliography: collect.Bibliography{Title: "Revised title", PreprintDate: "2025-04-01"}, Raw: json.RawMessage(`{}`)}
+	if err = s.Complete(ctx, job, collect.Page{Records: []collect.Record{rec}}); err != nil {
+		t.Fatal(err)
+	}
+	if r := reasons(); r["med"] != "已找到" {
+		t.Fatal("旧版本链接未匹配到按 DOI 收录的预印本", r["med"])
+	}
+	execSQL(t, s.DB, "INSERT INTO topic_sources(topic_id,source,path_kind,selector,update_clock) VALUES(2,'pubmed','query','imaging','updated')")
+	run(t, "plan", "-topic", "other", "-source", "pubmed", "-from", "2025-04-01", "-to", "2025-04-01")
+	job, err = s.Claim(ctx, "backfill")
+	if err != nil || job == nil || job.Scope.Source != "pubmed" {
+		t.Fatal("未取得 PubMed 任务", err)
+	}
+	if err = s.Complete(ctx, job, collect.Page{Records: []collect.Record{
+		{Key: "42", URL: "https://pubmed.ncbi.nlm.nih.gov/42/", IDs: []collect.Identifier{{Type: "pmid", Value: "42"}}, Raw: json.RawMessage(`{}`)},
+		{Key: "83", URL: "https://pubmed.ncbi.nlm.nih.gov/83/", IDs: []collect.Identifier{{Type: "pmid", Value: "83"}, {Type: "pmcid", Value: "PMC807"}}, Raw: json.RawMessage(`{}`)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if r := reasons(); r["epmc-med"] != "已找到" || r["epmc-pmc"] != "已找到" {
+		t.Fatal("Europe PMC 历史链接未匹配到 PubMed 收录的记录", r)
 	}
 }

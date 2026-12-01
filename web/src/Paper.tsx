@@ -140,6 +140,10 @@ export function Paper({
             </p>
           )}
           {review.summary && <p>{review.summary}</p>}
+          {!!a?.routing?.length && <details>
+            <summary>本主题学科分流记录（{a.routing.length}）</summary>
+            {a.routing.map((r,i) => <p key={i}>{date(r.at)} · {r.reason}{r.categories?.length ? " · "+r.categories.join("、") : ""}</p>)}
+          </details>}
           <p>
             {label(review.status)} · {review.depth || "仅题录"}
             {a?.manual ? " · 人工结论" : ""}
@@ -436,7 +440,7 @@ function VerdictForm({
     const f = new FormData(e.currentTarget),
       facets: Record<string, string[]> = {};
     for (const d of topic.schema.dimensions)
-      facets[d.key] = f.getAll(d.key).map(String);
+      facets[d.key] = f.getAll("facet:" + d.key).map(String);
     void submit(
       {
         status: String(f.get("status")),
@@ -472,7 +476,7 @@ function VerdictForm({
           {d.label}
           <select
             required
-            name={d.key}
+            name={"facet:" + d.key}
             multiple={d.multiSelect}
             defaultValue={
               d.multiSelect

@@ -121,25 +121,27 @@ func (s *Store) Correct(ctx context.Context, id, user int64, c Correction) error
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "SELECT glean_refresh_paper($1)", id)
+	_, err = tx.ExecContext(ctx, "SELECT glean_ingest_refresh($1)", id)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 func (s *Store) Assessment(ctx context.Context, slug string, id int64) (map[string]any, error) {
-	var review, card, fixes []byte
+	var review, card, fixes, routing []byte
 	var manual bool
 	var stage, status, last string
 	err := s.DB.QueryRowContext(ctx, `SELECT m.review,m.manual,coalesce(c.recommendation,'null'),coalesce(j.stage,'L1'),coalesce(j.status,'queued'),coalesce(j.last_error,''),
-      coalesce((SELECT jsonb_agg(jsonb_build_object('field',f.field,'value',f.value,'reason',f.reason,'at',f.created_at) ORDER BY f.id DESC) FROM field_resolutions f WHERE f.paper_id=m.paper_id),'[]')
+      coalesce((SELECT jsonb_agg(jsonb_build_object('field',f.field,'value',f.value,'reason',f.reason,'at',f.created_at) ORDER BY f.id DESC) FROM field_resolutions f WHERE f.paper_id=m.paper_id),'[]'),
+      coalesce((SELECT jsonb_agg(jsonb_build_object('at',e.created_at,'reason',e.result->>'reason','categories',e.result->'categories') ORDER BY e.id DESC)
+        FROM screening_evaluations e WHERE (e.topic_id,e.paper_id)=(m.topic_id,m.paper_id) AND e.stage='L1'),'[]')
       FROM topic_memberships m JOIN topics t ON t.id=m.topic_id LEFT JOIN screening_jobs j USING(topic_id,paper_id)
       LEFT JOIN adjudication_cards c ON (c.topic_id,c.paper_id)=(m.topic_id,m.paper_id) AND NOT resolved
-      WHERE t.slug=$2 AND m.paper_id=$1`, id, slug).Scan(&review, &manual, &card, &stage, &status, &last, &fixes)
+      WHERE t.slug=$2 AND m.paper_id=$1`, id, slug).Scan(&review, &manual, &card, &stage, &status, &last, &fixes, &routing)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return map[string]any{"review": json.RawMessage(review), "manual": manual, "card": json.RawMessage(card), "stage": stage, "status": status, "message": last, "corrections": json.RawMessage(fixes)}, err
+	return map[string]any{"review": json.RawMessage(review), "manual": manual, "card": json.RawMessage(card), "stage": stage, "status": status, "message": last, "corrections": json.RawMessage(fixes), "routing": json.RawMessage(routing)}, err
 }
 
 func validDatePrecision(s string) bool {

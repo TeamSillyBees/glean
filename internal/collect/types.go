@@ -45,10 +45,11 @@ type Bibliography struct {
 }
 
 type Page struct {
-	Records  []Record
-	Rejected []Rejected
-	Scanned  int
-	Next     string
+	AdvancedRange bool // An empty PubMed subrange can still advance the saved search.
+	Records       []Record
+	Rejected      []Rejected
+	Scanned       int
+	Next          string
 }
 
 type Rejected struct {
