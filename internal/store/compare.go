@@ -78,38 +78,74 @@ func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report,
 		return rep, err
 	}
 	defer tx.Rollback()
-	var since int
-	var until int
-	if err = tx.QueryRowContext(ctx, `SELECT extract(year from t.backfill_from)::int, extract(year from current_date)::int
-       FROM reference_sets s JOIN topics t ON t.id=s.topic_id WHERE s.id=$1`, setID).Scan(&since, &until); err != nil {
+	var since, until int
+	var topicID int64
+	search := c.Search
+	if err = tx.QueryRowContext(ctx, `SELECT t.id,t.slug,extract(year from t.backfill_from)::int,extract(year from current_date)::int
+       FROM reference_sets s JOIN topics t ON t.id=s.topic_id WHERE s.id=$1 AND ($2='' OR t.slug=$2)`, setID, search.Topic).Scan(&topicID, &search.Topic, &since, &until); err != nil {
 		return rep, err
 	}
-	q, err := matches(c.Search)
+	base, q, err := filterSQL(search, "")
 	if err != nil {
 		return rep, err
 	}
-	prefix, base, q, err := filterSQL(c.Search, q)
-	if err != nil {
-		return rep, err
-	}
-	sqlText := prefix + `, visible AS MATERIALIZED (SELECT w.paper_id ` + base + `),
-    refs AS MATERIALIZED (SELECT * FROM reference_items WHERE set_id=` + q.arg(setID) + `),
+	topic := q.arg(topicID)
+	sqlText := `WITH visible AS MATERIALIZED (SELECT w.paper_id ` + base + `),
+    items AS MATERIALIZED (SELECT * FROM reference_items WHERE set_id=` + q.arg(setID) + `),
+    names AS MATERIALIZED (SELECT venue,issn,coalesce(glean_venue_id(nullif(issn,'')),glean_venue_id(nullif(venue,'')),0) venue_id
+        FROM (SELECT DISTINCT venue,coalesce(ids->>'issn','') issn FROM items) n),
+    refs AS MATERIALIZED (SELECT r.*,n.venue_id,coalesce(regexp_replace(r.ids->>'acl','[.][^.]+$',''),'') acl_volume,
+        coalesce(nullif(r.year,0),substring(r.ids->>'acl' FROM '^([0-9]{4})[.]')::int,0) scope_year,
+        CASE WHEN r.ids ? 'arxiv' OR starts_with(r.ids->>'doi','10.48550/arxiv.') THEN 'arxiv'
+            WHEN lower(btrim(r.venue)) IN ('arxiv','biorxiv','medrxiv') THEN lower(btrim(r.venue)) END preprint_source
+        FROM items r JOIN names n ON n.venue=r.venue AND n.issn=coalesce(r.ids->>'issn','')),
+    routes AS (SELECT DISTINCT venue_id,acl_volume,scope_year FROM refs WHERE scope_year BETWEEN ` + q.arg(since) + ` AND ` + q.arg(until) + `
+        AND (SELECT backfill_from<=current_date FROM topics WHERE id=` + topic + `)),
+    enabled AS MATERIALIZED (SELECT * FROM topic_sources WHERE topic_id=` + topic + ` AND enabled),
+    runs AS MATERIALIZED (
+        SELECT cp.*,j.status,` + interruptedJob + ` interrupted,
+            EXISTS(SELECT FROM crawl_rejections b WHERE b.checkpoint_id=cp.id) rejected
+        FROM crawl_checkpoints cp JOIN enabled s USING(topic_id,source,path_kind,selector) JOIN jobs j ON j.checkpoint_id=cp.id
+        WHERE cp.venue_id IS NOT DISTINCT FROM s.venue_id),
+    selector_checks AS (
+        SELECT r.venue_id,r.acl_volume,r.scope_year,s.source,s.selector,bool_or(c.interrupted) interrupted,
+            bool_or(c.id IS NOT NULL AND (c.status<>'done' OR c.rejected)) incomplete,
+            CASE WHEN s.path_kind='volume' THEN count(*) FILTER (WHERE c.status='done')>0
+                ELSE coalesce(range_agg(daterange(c.window_from,c.window_to,'[]')) FILTER (WHERE c.status='done' AND c.basis='published')
+                    @> daterange(greatest(make_date(r.scope_year,1,1),(SELECT backfill_from FROM topics WHERE id=` + topic + `)),
+                        least(make_date(r.scope_year,12,31),current_date),'[]'),false) END checked
+        FROM routes r JOIN enabled s ON s.path_kind IN ('volume','issn') AND (s.edition_year IS NULL OR s.edition_year=r.scope_year)
+            AND CASE WHEN s.source='acl' AND r.acl_volume<>'' THEN s.selector=r.acl_volume ELSE s.venue_id=r.venue_id END
+        LEFT JOIN runs c ON (c.source,c.path_kind,c.selector)=(s.source,s.path_kind,s.selector)
+            AND r.scope_year BETWEEN extract(year FROM c.window_from) AND extract(year FROM c.window_to)
+        GROUP BY r.venue_id,r.acl_volume,r.scope_year,s.source,s.path_kind,s.selector),
+    source_checks AS (
+        SELECT venue_id,acl_volume,scope_year,source,bool_and(checked) checked,bool_or(incomplete) incomplete,bool_or(interrupted) interrupted
+        FROM selector_checks GROUP BY venue_id,acl_volume,scope_year,source),
+    coverage AS (
+        SELECT venue_id,acl_volume,scope_year,bool_or(checked) AND NOT bool_or(incomplete) complete,bool_or(interrupted) interrupted
+        FROM source_checks GROUP BY venue_id,acl_volume,scope_year),
+    query_gaps AS (SELECT DISTINCT r.scope_year FROM routes r JOIN runs c
+        ON r.scope_year BETWEEN extract(year FROM c.window_from) AND extract(year FROM c.window_to)
+        WHERE c.path_kind='query' AND c.interrupted),
+    independent AS NOT MATERIALIZED (
+        SELECT p.id,p.title FROM papers p JOIN topic_memberships m ON m.paper_id=p.id
+        WHERE m.topic_id=` + topic + ` AND p.merged_into IS NULL AND EXISTS(
+            SELECT FROM source_observations o JOIN crawl_hits h ON h.observation_id=o.id
+            JOIN crawl_checkpoints cp ON cp.id=h.checkpoint_id
+            WHERE o.paper_id=p.id AND o.source<>'history' AND cp.topic_id=m.topic_id)),
     hits AS (
-      SELECT r.item_key,i.paper_id FROM refs r CROSS JOIN LATERAL jsonb_each_text(r.ids) k JOIN paper_identifiers i ON (i.id_type,i.id_value)=(k.key,k.value) AND i.independently_seen
+      SELECT r.item_key,i.paper_id FROM refs r CROSS JOIN LATERAL jsonb_each_text(r.ids-'issn') k JOIN paper_identifiers i ON (i.id_type,i.id_value)=(k.key,k.value) AND i.independently_seen
       UNION SELECT r.item_key,o.paper_id FROM refs r JOIN source_observations o ON o.link=r.link AND r.link<>'' AND o.source<>'history' AND o.paper_id IS NOT NULL
-    ), discovered AS (SELECT h.item_key,array_agg(DISTINCT h.paper_id) ids FROM hits h JOIN papers p ON p.id=h.paper_id
-        JOIN topic_memberships m ON m.paper_id=p.id AND m.topic_id=1 WHERE cardinality(array_remove(p.sources,'history'))>0 GROUP BY h.item_key)
-    SELECT r.item_key,r.title,r.expected,r.year,coalesce(d.ids,'{}'),coalesce(m.machine,'{}'),vs.paper_id IS NOT NULL,
-      EXISTS(SELECT FROM papers p WHERE lower(p.title)=lower(r.title) AND r.title<>'' AND p.merged_into IS NULL AND cardinality(array_remove(p.sources,'history'))>0),
-      EXISTS(SELECT FROM topic_sources ts JOIN venues v ON v.id=ts.venue_id WHERE ts.topic_id=1 AND ts.enabled AND lower(v.name)=lower(r.venue) AND (ts.edition_year IS NULL OR ts.edition_year=r.year)),
-      EXISTS(SELECT FROM crawl_checkpoints cp JOIN jobs j ON j.checkpoint_id=cp.id JOIN venues v ON v.id=cp.venue_id
-        WHERE cp.topic_id=1 AND lower(v.name)=lower(r.venue) AND r.year BETWEEN extract(year FROM cp.window_from) AND extract(year FROM cp.window_to)
-        AND (cp.path_kind<>'volume' OR r.ids->>'acl' LIKE cp.selector||'.%' OR r.link LIKE '%'||cp.selector||'%')
-        AND (j.status IN ('paused','failed') OR j.last_error<>'')),
-      EXISTS(SELECT FROM crawl_checkpoints cp JOIN jobs j ON j.checkpoint_id=cp.id WHERE cp.topic_id=1 AND cp.source='acl' AND cp.path_kind='volume' AND r.ids->>'acl' LIKE cp.selector||'.%' AND j.status='done'
-        AND NOT EXISTS(SELECT FROM crawl_rejections b WHERE b.checkpoint_id=cp.id)),r.venue,
+    ), discovered AS (SELECT h.item_key,array_agg(DISTINCT h.paper_id) ids FROM hits h JOIN independent p ON p.id=h.paper_id GROUP BY h.item_key)
+    SELECT r.item_key,r.title,r.expected,r.scope_year,coalesce(d.ids,'{}'),coalesce(m.machine,'{}'),vs.paper_id IS NOT NULL,
+      EXISTS(SELECT FROM independent p WHERE r.title<>'' AND lower(p.title)=lower(r.title)),
+      cv.scope_year IS NOT NULL OR EXISTS(SELECT FROM enabled WHERE path_kind='query' AND source=r.preprint_source),
+      coalesce(cv.interrupted,false) OR ((cv.scope_year IS NULL OR r.preprint_source IS NOT NULL OR btrim(r.venue)='预印本') AND gap.scope_year IS NOT NULL),
+      coalesce(cv.complete,false),coalesce(nullif(btrim(r.venue),''),r.ids->>'issn',r.preprint_source,''),
       coalesce(j.stage,'') FROM refs r LEFT JOIN discovered d ON d.item_key=r.item_key
-      LEFT JOIN topic_memberships m ON m.topic_id=1 AND m.paper_id=d.ids[1] LEFT JOIN visible vs ON vs.paper_id=m.paper_id
+      LEFT JOIN coverage cv USING(venue_id,acl_volume,scope_year) LEFT JOIN query_gaps gap ON gap.scope_year=r.scope_year
+      LEFT JOIN topic_memberships m ON m.topic_id=` + topic + ` AND m.paper_id=d.ids[1] LEFT JOIN visible vs ON vs.paper_id=m.paper_id
       LEFT JOIN screening_jobs j ON (j.topic_id,j.paper_id)=(m.topic_id,m.paper_id) ORDER BY r.item_key`
 	rows, err := tx.QueryContext(ctx, sqlText, q.args...)
 	if err != nil {
@@ -175,8 +211,8 @@ func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report,
 		case interrupted:
 			x.Reason = "采集中断待补"
 		case complete:
-			x.Reason = "来源未收录（已查指定卷）"
-		case !covered && strings.TrimSpace(venue) != "":
+			x.Reason = "来源未收录（已查指定卷/期）"
+		case !covered && year != 0 && strings.TrimSpace(venue) != "":
 			x.Reason = "载体清单未覆盖"
 		default:
 			x.Reason = "待查"
@@ -197,7 +233,10 @@ func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report,
 		return rep, err
 	}
 	input, _ := json.Marshal(c.Search)
-	// A snapshot only needs to recognize the same filters. Guest tags stay out of the saved report.
+	// Personal filters are account-specific. Keep the existing key for guest reports.
+	if search.UserID != 0 {
+		input = append(input, fmt.Sprintf("/%d", search.UserID)...)
+	}
 	filters := fmt.Sprintf("\"%x\"", sha256.Sum256(input))
 	var previous []byte
 	err = tx.QueryRowContext(ctx, "SELECT totals FROM reference_runs WHERE set_id=$1 AND filters=$2 ORDER BY id DESC LIMIT 1", setID, string(filters)).Scan(&previous)

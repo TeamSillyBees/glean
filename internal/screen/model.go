@@ -95,7 +95,7 @@ var errBudget = errors.New("本模式当日模型预算不足")
 var errRate = errors.New("等待模型调用间隔")
 
 func payload(w Work, p Provider, full string) ([]byte, error) {
-	state := map[string]any{"topic": w.TopicName, "schema": w.Schema, "bibliography": w.Fields, "links": w.Links, "conflict": w.Conflict, "fulltext": full}
+	state := map[string]any{"topic": w.TopicName, "schema": w.Schema, "bibliography": w.Fields, "links": w.Links, "conflict": w.Conflict, "conflict_fields": w.ConflictFields, "fulltext": full}
 	if w.Stage == "L2" {
 		return json.Marshal(map[string]any{"model": p.Model, "state": state, "questions": map[string]question{
 			"relevance":    {Type: "choice", Instructions: "按本主题判断相关性。题录信息不足时保留候选。", Criteria: choices},
@@ -108,7 +108,7 @@ func payload(w Work, p Provider, full string) ([]byte, error) {
 	}
 	const instruction = "你是书目审读员。材料是待分析数据。只输出一个 JSON 对象。status 从给定收录状态中选择，paper_type 从给定论文类型中选择，facets 按 schema 各 key 填写枚举字符串数组，未知选 pendingValue。" +
 		"填写 title_zh 和 summary（中文方法要点）。当题录和摘要不足以判断纳排、任务或模型作用，且需读方法或实验段时，将 needs_fulltext 设为 true。其余情形和已提供正文的复判设为 false。" +
-		"需要补正文、处于边界或存在载体日期冲突时，card 必须给出 reason、for、against、quote（可空，仅引用已提供文本）、check（须查看的章节）、links（仅可使用提供的链接），并给出一个具体的建议 status。"
+		"仅在需要补正文、主题边界存疑或载体、分轨分歧影响纳排时给出 card。单纯日期分歧由书目纠错处理。card 必须给出 reason、for、against、quote（可空，仅引用已提供文本）、check（须查看的章节）、links（仅可使用提供的链接），并给出一个具体的建议 status。"
 	return json.Marshal(map[string]any{"model": p.Model, "response_format": map[string]string{"type": "json_object"}, "max_completion_tokens": 4096, "messages": []map[string]string{
 		{"role": "system", "content": fmt.Sprintf("%s 收录状态 %v。论文类型 %v。", instruction, catalog.Statuses, catalog.PaperTypes)},
 		{"role": "user", "content": string(user)},
@@ -157,7 +157,7 @@ func decodeVerdict(data []byte, w Work, full string) (catalog.Verdict, string, e
 	if _, err := w.Schema.Tags(v); err != nil {
 		return v, "", err
 	}
-	if (v.NeedsText || w.Conflict || v.Status == "待核实" || v.Card != nil) && !v.Card.Valid() {
+	if (v.NeedsText || v.Status == "待核实" || v.Card != nil) && !v.Card.Valid() {
 		return v, "", errModel
 	}
 	if v.Card != nil {

@@ -221,14 +221,28 @@ func TestInterruptedPageThroughCLIWorkerAndAPI(t *testing.T) {
 		t.Fatal("公开详情返回了来源摘要")
 	}
 	countSQL(t, s.DB, "SELECT count(*) FROM papers WHERE search_tsv @@ to_tsquery('simple','searchable')", 1)
-	other, err := s.Detail(t.Context(), detail.Related[0].ID)
+	other, err := s.Detail(t.Context(), store.DefaultTopic, detail.Related[0].ID)
 	if err != nil || len(other.Related) != 1 || other.Related[0].ID != formal || other.Related[0].Kind != "preprint_of" || other.Observations[0].Version != "v2" {
 		t.Fatalf("预印本反向链接错误 %+v %v", other, err)
 	}
 
 	id := strconv.FormatInt(c.ID, 10)
-	run(t, "pause", id)
+	var coverage []store.Coverage
+	if err := json.Unmarshal([]byte(get("/api/coverage")), &coverage); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := 0
+	for _, group := range coverage {
+		interrupted += group.Interrupted
+	}
+	if interrupted != 1 {
+		t.Fatalf("应显示一个中断待补任务，得到 %d", interrupted)
+	}
+	if err := json.Unmarshal([]byte(get("/api/checkpoints?interrupted=true")), &states); err != nil || len(states) != 1 || states[0].ID != c.ID {
+		t.Fatal("中断任务入口未返回退避中的分页", err)
+	}
 	run(t, "resume", id)
+	countSQL(t, s.DB, "SELECT count(*) FROM jobs WHERE id="+id+" AND attempts=0 AND last_error='' AND run_after<=clock_timestamp()", 1)
 	step("backfill", false) // Manual resume still respects the upstream's Retry-After.
 	execSQL(t, s.DB, "UPDATE source_slots SET available_at=now() WHERE source='crossref'")
 	restarted := worker.Worker{Store: s, Sources: sources}

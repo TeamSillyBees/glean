@@ -65,6 +65,10 @@ func cookie(r *http.Request, value string, age int) *http.Cookie {
 	return &http.Cookie{Name: "glean_session", Path: "/", Value: value, HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode, MaxAge: age}
 }
 func maintenance(mux *http.ServeMux, s *store.Store) {
+	mux.HandleFunc("GET /api/coverage", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Coverage(r.Context(), requestTopic(r, ""))
+		respond(w, v, err)
+	})
 	mux.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
 		var b struct{ Name, Password string }
 		if !decode(w, r, &b) {
@@ -103,9 +107,7 @@ func maintenance(mux *http.ServeMux, s *store.Store) {
 		if !decode(w, r, &o) {
 			return
 		}
-		if o.Topic == "" {
-			o.Topic = "llm-agent"
-		}
+		o.Topic = requestTopic(r, o.Topic)
 		if s.IDs == nil {
 			http.Error(w, "服务需要配置 GLEAN_NODE_ID 才能创建任务", 503)
 			return
@@ -124,7 +126,7 @@ func maintenance(mux *http.ServeMux, s *store.Store) {
 				http.Error(w, "任务 ID 无效", 400)
 				return
 			}
-			err = s.Change(r.Context(), id, action, r.URL.Query().Get("restart") == "true")
+			err = s.Change(r.Context(), requestTopic(r, ""), id, action, r.URL.Query().Get("restart") == "true")
 			if errors.Is(err, store.ErrJobState) {
 				http.Error(w, err.Error(), 409)
 				return
@@ -133,7 +135,7 @@ func maintenance(mux *http.ServeMux, s *store.Store) {
 		}))
 	}
 	mux.HandleFunc("GET /api/sources", func(w http.ResponseWriter, r *http.Request) {
-		rows, err := s.DB.QueryContext(r.Context(), `SELECT ts.source,ts.path_kind,ts.selector,ts.enabled,coalesce(v.name,''),ts.update_clock,coalesce(ts.edition_year,0) FROM topic_sources ts JOIN topics t ON t.id=ts.topic_id LEFT JOIN venues v ON v.id=ts.venue_id WHERE t.slug='llm-agent' ORDER BY ts.source,ts.selector`)
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT ts.source,ts.path_kind,ts.selector,ts.enabled,coalesce(v.name,''),ts.update_clock,coalesce(ts.edition_year,0) FROM topic_sources ts JOIN topics t ON t.id=ts.topic_id LEFT JOIN venues v ON v.id=ts.venue_id WHERE t.slug=$1 ORDER BY ts.source,ts.selector`, requestTopic(r, ""))
 		if err != nil {
 			respond(w, nil, err)
 			return
@@ -200,15 +202,18 @@ func maintenance(mux *http.ServeMux, s *store.Store) {
 			if b.Kind == "issn" {
 				kind = "journal"
 			}
-			err = tx.QueryRowContext(r.Context(), `INSERT INTO venues(id,name,kind) VALUES($1,$2,$3)
-				ON CONFLICT(name) DO UPDATE SET name=excluded.name WHERE venues.kind=excluded.kind RETURNING id`, s.IDs.Generate().Int64(), b.Venue, kind).Scan(&venueID)
+			err = tx.QueryRowContext(r.Context(), `INSERT INTO venues(id,name,kind,issns) VALUES($1,
+				coalesce((SELECT name FROM venues WHERE id=glean_venue_id($2)),$2),$3,CASE WHEN $3='journal' THEN ARRAY[$4::text] ELSE '{}' END)
+				ON CONFLICT(name) DO UPDATE SET issns=ARRAY(SELECT DISTINCT x FROM unnest(venues.issns||excluded.issns) x ORDER BY x)
+				WHERE venues.kind=excluded.kind RETURNING id`, s.IDs.Generate().Int64(), b.Venue, kind, b.Selector).Scan(&venueID)
 			if err != nil {
 				respond(w, nil, err)
 				return
 			}
 		}
-		_, err = tx.ExecContext(r.Context(), `INSERT INTO topic_sources(topic_id,source,path_kind,selector,update_clock,enabled,edition_year,venue_id) SELECT id,$1,$2,$3,$4,$5,NULLIF($6,0),$7 FROM topics WHERE slug='llm-agent'
-  ON CONFLICT(topic_id,source,path_kind,selector) DO UPDATE SET enabled=excluded.enabled,update_clock=excluded.update_clock,edition_year=excluded.edition_year,venue_id=coalesce(excluded.venue_id,topic_sources.venue_id)`, b.Source, b.Kind, b.Selector, b.Basis, b.Enabled, b.Year, venueID)
+		var topicID int64
+		err = tx.QueryRowContext(r.Context(), `INSERT INTO topic_sources(topic_id,source,path_kind,selector,update_clock,enabled,edition_year,venue_id) SELECT id,$1,$2,$3,$4,$5,NULLIF($6,0),$7 FROM topics WHERE slug=$8
+  ON CONFLICT(topic_id,source,path_kind,selector) DO UPDATE SET enabled=excluded.enabled,update_clock=excluded.update_clock,edition_year=excluded.edition_year,venue_id=coalesce(excluded.venue_id,topic_sources.venue_id) RETURNING topic_id`, b.Source, b.Kind, b.Selector, b.Basis, b.Enabled, b.Year, venueID, requestTopic(r, "")).Scan(&topicID)
 		if err == nil {
 			err = tx.Commit()
 		}

@@ -52,7 +52,7 @@ flowchart LR
 - **L1 零成本学科与载体分流**：已命中主题目标会议/期刊清单的整卷条目直接进入 L2，不做关键词预过滤；来自每日大流量预印本或宽口检索的条目，先依据来源学科分类（如 arXiv 学科类目、OpenAlex 概念树）筛掉纯无关学科，记录分流依据到 `screening_evaluations`（不物理删库，随时可抽查）。
 - **L2 `Jev` 低成本校准初筛**：复用 System One 概率校准问答协议（传入标题、摘要、载体与主题判别口径，校验返回的选项概率分布、置信度 `confidence` 与信息充分度）。当 `明确非主题` 概率达到主题配置阈值（如高置信度阈值可按参照书目校准）时，直接写入`明确非主题`结束流程，省去大模型调用开销；其余相关、邻近或低置信度条目流向 L3。
 - **L3 `gpt-6.1-terra` 深度精判与按需正文复判**：通过 OpenAI 兼容结构化 JSON 输出协议，一次调用产出：收录状态、论文类型、全部主题专属维度值（按该主题维度配置严格校验枚举值，无法判定项显式输出 `待核`）、中文对照题名、简明核心方法要点，以及 `needs_fulltext` 标记与需核查问题。当 `needs_fulltext = true` 时，后台自动尝试经 arXiv / PMC / ACL Anthology PDF / Unpaywall 获取合法开放正文（提取方法与实验段），再发起一次 `gpt-6.1-terra` 复判。
-- **L4 方向性裁决建议卡与人工裁决**：对拉取不到公开正文、复判后仍处边界或存在跨源关键字段冲突的极少数条目，`gpt-6.1-terra` 预先生成写入 `adjudication_cards` 的**结构化方向性建议卡**——包含建议收录状态与维度值、正反判断依据、原文摘录句、卡点分类（`缺正文方法段` / `主题边界争议` / `分轨或载体待核` / `多源日期冲突`）、建议人工重点查看的章节与官方直达链接。维护者在网页中可一键“采纳建议”或修改任意字段后保存；人工决定独立存表，后续任何模型重跑均不得覆盖。
+- **L4 方向性裁决建议卡与人工裁决**。需要补正文、复判后主题边界仍存疑，或分轨、载体分歧影响纳排时，`gpt-6.1-terra` 给出建议收录状态与维度值、正反判断依据、原文摘录句、需要核查的章节与官方链接。待人工处理的建议存入 `adjudication_cards`。普通书目日期分歧在详情逐字段纠正。维护者可采纳或修改建议，人工决定独立存表。
 - **密钥与费用保护**：`Jev` 与 `gpt-6.1-terra` 的接口地址、模型标识和环境变量密钥名由服务端配置注入，绝不落库或写入日志。数据库共享维护调用次数、预留 token 与速率上限；触及配额上限时任务自动进入等待状态并保留断点，调整配额后可原地续跑。
 
 ## 核心数据表与索引设计
@@ -62,7 +62,7 @@ flowchart LR
 | 分组 | 核心表 | 职责与关键字段 |
 | --- | --- | --- |
 | **主题与载体** | `topics`、`topic_sources`、`venues` | `topics` 存主题名称、说明、默认回溯起点、**专属维度配置 JSONB** 与筛选口径版本；`topic_sources` 存该主题启用的数据源、目标会议卷清单、期刊 ISSN 清单及宽口检索式；`venues` 维护标准会议/期刊名、别名、ISSN、DBLP 前缀、CCF 等级、JIF 数值/年份及出处。 |
-| **文献与多源观察** | `papers`、`paper_identifiers`、`paper_relations`、`source_observations`、`field_resolutions` | `papers` 存汇总展示字段（原题、中文题名、作者、摘要、标准载体、分轨、三类日期、发表状态、核验深度、冲突标记、全文检索 `search_tsv`）；`paper_identifiers` 建 `(id_type, id_value)` 唯一索引支撑显式标识去重；`paper_relations` 存预印本↔正式版及疑似同篇关系；`source_observations` 留存各来源原始观察与拉取时间；`field_resolutions` 存多源冲突裁决与人工书目纠错历史。 |
+| **文献与多源观察** | `papers`、`paper_identifiers`、`paper_relations`、`source_observations`、`field_resolutions` | `papers` 存原题、作者、摘要、标准载体、分轨、三类日期、发表状态和分歧字段。中文译题和核验深度随主题保存在 `topic_memberships.review`。`paper_identifiers` 按标识去重，`paper_relations` 记录版本关联，`source_observations` 留存来源原值与获取时间，`field_resolutions` 保存人工书目纠错历史。 |
 | **主题纳排与裁决** | `topic_memberships`、`screening_evaluations`、`adjudication_cards` | `topic_memberships` 存一篇论文在某主题下的当前投影：公共枚举列（`inclusion_status`、`publication_status`、`venue_scope`、`paper_type`、`verification_depth`、`source_count`、`has_conflict`）、**专属维度键值数组 `facet_tags text[]`**、首次发现时间、人工裁决标记；`screening_evaluations` 记录 L1/L2/L3 每次评估的模型版本、概率/置信度与原始结构化输出；`adjudication_cards` 存待人工裁决的方向性建议卡及处理状态。 |
 | **走查调度与断点** | `crawl_checkpoints`、`jobs` | `crawl_checkpoints` 按`(topic_id, source, path_kind, scope_key)`记录覆盖起止、分页游标、完成状态与最近失败原因；`jobs` 为 PostgreSQL 持久化队列（`queue`、`status`、`run_after`、`attempts`、`payload`），工作协程用 `SELECT ... FOR UPDATE SKIP LOCKED` 并发领取采集、正文提取与模型判读任务。 |
 | **参照查漏** | `reference_sets`、`reference_items` | 管理每套独立参照书目（如首轮 4,059 条 `llm-agent` 历史记录、会议官方目录或综述参考文献），记录每条参照项的标识、预期分类、本轮匹配论文 ID、漏项归因分类与纳排一致性比对结果。 |
@@ -74,7 +74,7 @@ flowchart LR
 - **倒排与复合索引**：
   - 在 `topic_memberships(topic_id, inclusion_status, published_date DESC, id DESC)` 等高频组合上建 B-Tree 索引，保证默认浏览与翻页走索引扫描；
   - 将某篇论文在当前主题下的所有公共与专属筛选值统一投影为规范键值数组 `facet_tags text[]`（如 `['dir:LLM → 知识构建与治理', 'task:知识抽取', 'task:本体工程', 'llm_role:核心算法', 'medical:是']`），建立 **GIN 倒排索引**。同维度多选（或）编译为 `facet_tags && ARRAY[...]`，跨维度交集（且）由多个 `AND` 条件组合，排除项使用 `NOT (facet_tags && ARRAY[...])`，在数十万条规模下依然可快速过滤并支持动态分组计数；
-  - 在 `papers` 上维护题名、中文题名、摘要与作者的全文检索索引（`tsvector` + GIN）以及标识符精确查找索引，保障精准查文与关键词检索响应迅速。
+  - `papers.search_tsv` 索引原题、摘要与作者。原题和当前主题的 `topic_memberships.review->>'title_zh'` 分别使用 `pg_trgm` GIN 索引支持片段检索。疑似同题按 `lower(title)` 查询，显式标识有独立索引。
 
 ## 双层筛选模型与 LLM / Agent 知识工程配置结构
 
@@ -171,6 +171,6 @@ flowchart LR
 首轮聚焦核心走查、筛选、核对与查漏闭环，但数据表与接口已为以下进阶体验做好预留，避免后续返工：
 
 1. **全键盘极速裁决台**：`adjudication_cards` 独立存有推荐结论、正反依据与原文高亮句，后续可直接叠加双栏分屏裁决视图（`J/K` 切篇、数字键一键采纳建议或改判、右侧对照展示公开正文片段与多源原值），无需改动后端模型流程。
-2. **维度演进后的局部增量重标**：`screening_evaluations` 记录每次打标所用的 `facet_schema` 版本和模型版本。当维护者新增一个维度或微调某选项口径时，只需为受影响主题中未覆盖新版本或处于 `待核` 的论文排队重跑 L3，不重复抓取上游文献源。
+2. **维度演进后的局部增量重标**。`screening_evaluations` 记录每次判读所用的维度版本和模型版本。保存新的 `facet_schema.version` 会在同一事务内将本主题已通过初筛且仍需机器判读的条目重新排入 L3。人工决定与明确排除的条目保留。
 3. **跨主题共享底层文献与多源观察池**：`papers`、`paper_identifiers` 与 `source_observations` 均独立于主题存在。后续迁入 `生物医学 AI` 与 `生物医学世界模型` 时，同一届会议或每日预印本只抓一次，即可按各主题的 `topic_sources` 和 `facet_schema` 分别走各自的四步漏斗。
 4. **综述参考文献一键转查漏集与引文补漏**：`reference_sets` 与 `paper_relations` 均按统一标识模型设计，后续可直接支持粘贴一篇领域综述的 DOI 或 BibTeX，自动拉取其参考文献生成参照查漏集，并将未收录的引用论文一键送入走查队列。

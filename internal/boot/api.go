@@ -18,10 +18,7 @@ func Handler(s *store.Store) http.Handler {
 	for _, path := range []string{"/api/papers", "/api/checkpoints"} {
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query()
-			topic := q.Get("topic")
-			if topic == "" {
-				topic = "llm-agent"
-			}
+			topic := requestTopic(r, "")
 			var before int64
 			limit := 50
 			var err error
@@ -42,7 +39,11 @@ func Handler(s *store.Store) http.Handler {
 			var data any
 			if path == "/api/papers" && hasFilters(q) {
 				var result store.SearchResult
-				result, err = s.Search(r.Context(), store.SearchRequest{Topic: topic, Filters: queryFilters(q), Limit: limit, Cursor: q.Get("cursor")})
+				req := store.SearchRequest{Topic: topic, Filters: queryFilters(q), Limit: limit, Cursor: q.Get("cursor")}
+				if !searchSession(w, r, s, &req) {
+					return
+				}
+				result, err = s.Search(r.Context(), req)
 				data = result.Papers
 				if result.Next != "" {
 					w.Header().Set("X-Next-Cursor", result.Next)
@@ -50,7 +51,7 @@ func Handler(s *store.Store) http.Handler {
 			} else if path == "/api/papers" {
 				data, err = s.Papers(r.Context(), topic, before, limit)
 			} else {
-				data, err = s.Checkpoints(r.Context(), topic, before, limit)
+				data, err = s.Checkpoints(r.Context(), topic, before, limit, q.Get("interrupted") == "true")
 			}
 			respond(w, data, err)
 		})
@@ -61,7 +62,7 @@ func Handler(s *store.Store) http.Handler {
 			http.Error(w, "论文 ID 无效", 400)
 			return
 		}
-		data, err := s.Detail(r.Context(), id)
+		data, err := s.Detail(r.Context(), requestTopic(r, ""), id)
 		respond(w, data, err)
 	})
 	maintenance(mux, s)
@@ -77,7 +78,7 @@ func respond(w http.ResponseWriter, data any, err error) {
 		return
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, "找不到这篇论文", 404)
+		http.Error(w, "找不到对应记录", 404)
 		return
 	}
 	if err != nil {

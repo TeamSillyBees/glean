@@ -24,7 +24,7 @@ func (w Worker) Step(ctx context.Context, mode string) (bool, error) {
 	}
 	source := w.Sources[j.Scope.Source]
 	if source == nil && j.Scope.Source != "history" {
-		return true, w.Store.Fail(ctx, j, "来源未注册", false, 0, 0)
+		return true, w.Store.Fail(ctx, j, collect.SourceError{Message: "来源未注册"}, 0)
 	}
 	var page collect.Page
 	var fetchErr error
@@ -48,31 +48,32 @@ func (w Worker) Step(ctx context.Context, mode string) (bool, error) {
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if ctx.Err() != nil || errors.Is(err, store.ErrLostClaim) {
-		return true, w.Store.Fail(finish, j, "", true, 0, 0)
+		return true, w.Store.Fail(finish, j, collect.SourceError{Retry: true}, 0)
 	}
 	if fetchErr == nil {
 		if store.Transient(err) {
-			return true, w.Store.Fail(finish, j, "数据库暂时不可用，将重读本页", true, 2*time.Second, 0)
+			return true, w.Store.Fail(finish, j, collect.SourceError{Message: "数据库暂时不可用，将重读本页", Retry: true, After: 2 * time.Second}, 0)
 		}
 		reason := store.DBError(err)
 		if errors.Is(err, store.ErrPagination) {
 			reason = store.ErrPagination.Error()
 		}
-		return true, w.Store.Fail(finish, j, reason, false, 0, 0)
+		return true, w.Store.Fail(finish, j, collect.SourceError{Message: reason}, 0)
 	}
 	var failure *collect.SourceError
 	if !errors.As(fetchErr, &failure) {
-		return true, w.Store.Fail(finish, j, "读取来源失败", false, 0, 0)
+		return true, w.Store.Fail(finish, j, collect.SourceError{Message: "读取来源失败"}, 0)
 	}
-	delay := failure.After
-	if failure.Retry {
-		delay = max(time.Second<<min(j.Attempts, 8), delay)
+	result := *failure
+	if result.Retry {
+		result.After = max(time.Second<<min(j.Attempts, 8), result.After)
+		result.Retry = j.Attempts < 6
 	}
-	sourceDelay := delay
-	if failure.Pending {
+	sourceDelay := result.After
+	if result.Pending {
 		sourceDelay = 0
 	}
-	return true, w.Store.Fail(finish, j, failure.Message, failure.Pending || (failure.Retry && j.Attempts < 6), delay, sourceDelay)
+	return true, w.Store.Fail(finish, j, result, sourceDelay)
 }
 
 func (w Worker) Run(ctx context.Context, mode string, count int) error {

@@ -18,21 +18,21 @@ type Decision struct {
 	Adopt   bool            `json:"adopt"`
 }
 
-func (s *Store) Decide(ctx context.Context, id, user int64, d Decision) error {
+func (s *Store) Decide(ctx context.Context, slug string, id, user int64, d Decision) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	// Take the same lock order as a finishing model call.
-	if _, err = tx.ExecContext(ctx, "SELECT 1 FROM screening_jobs WHERE paper_id=$1 AND topic_id=1 FOR UPDATE", id); err != nil {
+	if _, err = tx.ExecContext(ctx, "SELECT 1 FROM screening_jobs WHERE paper_id=$1 AND topic_id=(SELECT id FROM topics WHERE slug=$2) FOR UPDATE", id, slug); err != nil {
 		return err
 	}
 	var schema catalog.Schema
 	var raw []byte
 	var topic int64
 	err = tx.QueryRowContext(ctx, `SELECT t.id,t.facet_schema FROM topic_memberships m JOIN topics t ON t.id=m.topic_id
-       WHERE m.paper_id=$1 AND t.slug='llm-agent' FOR UPDATE OF m`, id).Scan(&topic, &raw)
+       WHERE m.paper_id=$1 AND t.slug=$2 FOR UPDATE OF m`, id, slug).Scan(&topic, &raw)
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func (s *Store) Correct(ctx context.Context, id, user int64, c Correction) error
 	}
 	return tx.Commit()
 }
-func (s *Store) Assessment(ctx context.Context, id int64) (map[string]any, error) {
+func (s *Store) Assessment(ctx context.Context, slug string, id int64) (map[string]any, error) {
 	var review, card, fixes []byte
 	var manual bool
 	var stage, status, last string
@@ -135,7 +135,7 @@ func (s *Store) Assessment(ctx context.Context, id int64) (map[string]any, error
       coalesce((SELECT jsonb_agg(jsonb_build_object('field',f.field,'value',f.value,'reason',f.reason,'at',f.created_at) ORDER BY f.id DESC) FROM field_resolutions f WHERE f.paper_id=m.paper_id),'[]')
       FROM topic_memberships m JOIN topics t ON t.id=m.topic_id LEFT JOIN screening_jobs j USING(topic_id,paper_id)
       LEFT JOIN adjudication_cards c ON (c.topic_id,c.paper_id)=(m.topic_id,m.paper_id) AND NOT resolved
-      WHERE t.slug='llm-agent' AND m.paper_id=$1`, id).Scan(&review, &manual, &card, &stage, &status, &last, &fixes)
+      WHERE t.slug=$2 AND m.paper_id=$1`, id, slug).Scan(&review, &manual, &card, &stage, &status, &last, &fixes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -18,6 +18,8 @@ var migrations embed.FS
 
 var errPGVersion = errors.New("需要 PostgreSQL 16 或以上版本")
 
+const DefaultTopic = "llm-agent"
+
 type Store struct {
 	DB  *sql.DB
 	IDs *snowflake.Node

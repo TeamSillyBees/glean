@@ -60,7 +60,7 @@ func (s *Store) Claim(ctx context.Context, mode string) (*Job, error) {
 		}
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE jobs SET status='running',claim_id=$2,lease_until=now()+interval '2 minutes',
-		attempts=$3 WHERE id=$1`, j.ID, j.ClaimID, j.Attempts); err != nil {
+		attempts=$3,awaiting_publication=false WHERE id=$1`, j.ID, j.ClaimID, j.Attempts); err != nil {
 		return nil, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE source_slots SET available_at=now()+interval '2 minutes',claim_id=$2,last_mode=$3 WHERE source=$1`,
@@ -70,20 +70,21 @@ func (s *Store) Claim(ctx context.Context, mode string) (*Job, error) {
 	return &j, tx.Commit()
 }
 
-func (s *Store) Change(ctx context.Context, id int64, action string, restart bool) error {
+func (s *Store) Change(ctx context.Context, topic string, id int64, action string, restart bool) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var checkpoint int64
+	const scope = ` AND checkpoint_id IN (SELECT c.id FROM crawl_checkpoints c JOIN topics t ON t.id=c.topic_id WHERE t.slug=$2) RETURNING checkpoint_id`
 	switch action {
 	case "pause":
-		err = tx.QueryRowContext(ctx, `UPDATE jobs SET status='paused',claim_id=NULL,lease_until=NULL
-			WHERE id=$1 AND status IN ('queued','running') RETURNING checkpoint_id`, id).Scan(&checkpoint)
+		err = tx.QueryRowContext(ctx, `UPDATE jobs SET status='paused',claim_id=NULL,lease_until=NULL,awaiting_publication=false
+			WHERE id=$1 AND status IN ('queued','running')`+scope, id, topic).Scan(&checkpoint)
 	case "resume":
-		err = tx.QueryRowContext(ctx, `UPDATE jobs SET status='queued',attempts=0,run_after=clock_timestamp()
-			WHERE id=$1 AND status IN ('paused','failed') RETURNING checkpoint_id`, id).Scan(&checkpoint)
+		err = tx.QueryRowContext(ctx, `UPDATE jobs SET status='queued',attempts=0,last_error='',awaiting_publication=false,run_after=clock_timestamp()
+			WHERE id=$1 AND (status IN ('paused','failed') OR (status='queued' AND last_error<>''))`+scope, id, topic).Scan(&checkpoint)
 	default:
 		return ErrJobState
 	}
@@ -119,7 +120,7 @@ func releaseSlot(ctx context.Context, tx *sql.Tx, j *Job, delay time.Duration) e
 }
 
 // Fail stores only caller-supplied safe diagnostics. The committed cursor stays in place.
-func (s *Store) Fail(ctx context.Context, j *Job, reason string, retry bool, delay, sourceDelay time.Duration) error {
+func (s *Store) Fail(ctx context.Context, j *Job, failure collect.SourceError, sourceDelay time.Duration) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -131,11 +132,12 @@ func (s *Store) Fail(ctx context.Context, j *Job, reason string, retry bool, del
 	}
 	if claimErr == nil {
 		state := "failed"
-		if retry {
+		if failure.Retry || failure.Pending {
 			state = "queued"
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE jobs SET status=$2,claim_id=NULL,lease_until=NULL,last_error=$3,
-			run_after=clock_timestamp()+$4::bigint*interval '1 millisecond' WHERE id=$1`, j.ID, state, reason, delay.Milliseconds())
+			run_after=clock_timestamp()+$4::bigint*interval '1 millisecond',awaiting_publication=$5 WHERE id=$1`,
+			j.ID, state, failure.Message, failure.After.Milliseconds(), failure.Pending)
 		if err != nil {
 			return err
 		}

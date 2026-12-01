@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func crossref(ctx context.Context, a *adapter, s Scope, cursor string) (Page, error) {
@@ -208,8 +209,18 @@ func openalex(ctx context.Context, a *adapter, s Scope, cursor string) (Page, er
 				r.Authors = append(r.Authors, a.Author.Name)
 			}
 		}
+		if r.Published == "" {
+			for _, layout := range []string{"2006-01", "2006"} {
+				if _, err := time.Parse(layout, item.PublicationDate); err == nil {
+					r.Published = item.PublicationDate
+					break
+				}
+			}
+		}
 		if item.Type == "preprint" {
 			r.PreprintDate = r.Published
+		} else {
+			r.OnlineDate = r.Published
 		}
 		r.identify("openalex", key)
 		r.publicationIDs(item.DOI, "")

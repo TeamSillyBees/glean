@@ -193,6 +193,39 @@ nav a.active {
   align-items: start;
   margin-top: 1.7rem;
 }
+.coverage-summary {
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.coverage-summary details { border: 0; }
+.coverage-summary summary small { margin-left: 0.45rem; font-weight: 400; }
+.coverage-summary > a { display: inline-block; margin-bottom: 0.4rem; }
+.coverage-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.35rem 1rem;
+  padding: 0.6rem 0;
+  border-top: 1px solid var(--line);
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.coverage-group p, .coverage-group > div + div, .publication-dates { color: var(--muted); }
+.classification {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+.classification:not(:empty) { margin-top: 0.5rem; }
+.classification span {
+  border-radius: 0.45rem;
+  background: #edf2ec;
+  color: var(--forest);
+  padding: 0.12rem 0.5rem;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+.empty button + button { margin-left: 0.5rem; }
 .desktop {
   border-right: 1px solid var(--line);
   padding-right: 1.3rem;
@@ -545,6 +578,7 @@ dialog button.primary {
   color: var(--green);
 }
 @media (max-width: 760px) {
+  .coverage-group { grid-template-columns: 1fr; }
   header {
     padding: 0.65rem 4%;
     min-height: unset;

@@ -35,6 +35,8 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 	if err = s.Complete(ctx, job, collect.Page{Records: records}); err != nil {
 		t.Fatal(err)
 	}
+	// The classifier may accept a paper with a bibliographic date disagreement.
+	execSQL(t, s.DB, `UPDATE papers SET has_field_conflict=true,conflict_fields=ARRAY['online_date'] WHERE title='relevant'`)
 	var raw []byte
 	var schema catalog.Schema
 	if err = s.DB.QueryRow("SELECT facet_schema FROM topics LIMIT 1").Scan(&raw); err != nil {
@@ -169,7 +171,7 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 	request("POST", fmt.Sprintf("/api/papers/%d/rescreen", id), map[string]string{}, admin, 409)
 	request("POST", fmt.Sprintf("/api/papers/%d/correction", id), map[string]any{"field": "title", "value": "人工修正", "reason": "与会议目录核对"}, admin, 200)
 	execSQL(t, s.DB, "SELECT glean_refresh_paper($1)", id)
-	d, e := s.Detail(ctx, id)
+	d, e := s.Detail(ctx, store.DefaultTopic, id)
 	if e != nil || d.Title != "人工修正" || d.Observations[0].Title != "boundary" || d.Assessment["manual"] != true {
 		t.Fatal("人工修改或来源原值丢失", e)
 	}
@@ -184,7 +186,52 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 	if b := string(request("GET", "/api/personal", nil, admin, 200)); strings.Contains(b, "再读") {
 		t.Fatal("个人标签跨账号可见")
 	}
-	refs, e := s.LoadReferences(ctx, "独立参照", "测试", []store.Reference{
+	var result store.SearchResult
+	selectedTag := store.SearchRequest{Filters: store.Filters{Include: map[string][]string{"tag": {"再读"}}}}
+	checkSearch := func(q store.SearchRequest, cookie *http.Cookie, want int) {
+		t.Helper()
+		if err := json.Unmarshal(request("POST", "/api/search", q, cookie, 200), &result); err != nil || result.Total != want {
+			t.Fatalf("个人标签检索得到 %d 篇，期望 %d，错误 %v", result.Total, want, err)
+		}
+	}
+	checkSearch(selectedTag, reader, 1)
+	selectedTag.Marks = data.Papers
+	checkSearch(selectedTag, admin, 0)
+	checkSearch(selectedTag, nil, 1)
+	request("POST", "/api/search", store.SearchRequest{Marks: make([]store.Reading, 5001)}, nil, 400)
+
+	// The second topic shares papers but has its own schema, assessments and queue.
+	execSQL(t, s.DB, `INSERT INTO topics(id,slug,name,backfill_from,facet_schema)
+		SELECT 2,'other','另一个主题',backfill_from,facet_schema FROM topics WHERE id=1;
+		INSERT INTO topic_memberships(topic_id,paper_id,inclusion_status,manual)
+		SELECT 2,paper_id,inclusion_status,manual FROM topic_memberships WHERE topic_id=1;
+		UPDATE screening_jobs SET stage='done',status='done' WHERE topic_id=2;
+		UPDATE screening_jobs SET stage='L2',status='queued' WHERE topic_id=2 AND paper_id=(SELECT id FROM papers WHERE title='text')`)
+	schema.Version = "review-2"
+	configBody := map[string]any{"schema": schema, "threshold": 0.98, "from": "2025-01-01"}
+	request("POST", "/api/topic?topic=other", configBody, admin, 200)
+	countSQL(t, s.DB, "SELECT count(*) FROM screening_jobs WHERE topic_id=2 AND stage='L3' AND status='queued'", 1)
+	countSQL(t, s.DB, "SELECT count(*) FROM screening_jobs WHERE topic_id=1 AND stage='done'", 4)
+	execSQL(t, s.DB, "UPDATE screening_jobs SET stage='done',status='done' WHERE topic_id=2 AND stage='L3'")
+	request("POST", "/api/topic?topic=other", configBody, admin, 200)
+	countSQL(t, s.DB, "SELECT count(*) FROM screening_jobs WHERE topic_id=2 AND stage='L3'", 0)
+	request("POST", "/api/sources?topic=other", map[string]any{"source": "crossref", "kind": "issn", "selector": "1041-4347", "venue": "TKDE", "basis": "updated", "enabled": true}, admin, 200)
+	if body := string(request("GET", "/api/sources?topic=other", nil, nil, 200)); !strings.Contains(body, "IEEE Transactions on Knowledge and Data Engineering") || strings.Contains(body, "2025.acl-short") {
+		t.Fatal("另一主题的来源清单错误")
+	}
+	var otherSet store.RefSet
+	otherRef := map[string]any{"name": "仅本主题", "items": []store.Reference{{Title: "relevant", IDs: map[string]string{"doi": "10.1234/relevant"}, Year: 2025}}}
+	if err := json.Unmarshal(request("POST", "/api/references?topic=other", otherRef, admin, 200), &otherSet); err != nil {
+		t.Fatal(err)
+	}
+	if body := string(request("GET", "/api/references", nil, admin, 200)); strings.Contains(body, "仅本主题") {
+		t.Fatal("主题参照集串用")
+	}
+	otherReport, err := s.Compare(ctx, otherSet.ID, store.Comparison{})
+	if err != nil || otherReport.Totals.Found != 0 || otherReport.Totals.Reasons["标识归并差异"] != 0 {
+		t.Fatal("把其他主题的走查计入本主题找回", otherReport.Totals, err)
+	}
+	refs, e := s.LoadReferences(ctx, store.DefaultTopic, "独立参照", "测试", []store.Reference{
 		{Key: "1", IDs: map[string]string{"doi": "10.1234/relevant"}, Expected: map[string][]string{"status": {"正式纳入"}, "task": {"知识抽取"}}, Year: 2025},
 		{Key: "duplicate", IDs: map[string]string{"doi": "10.1234/RELEVANT"}, Year: 2025},
 		{Key: "2", Title: "仅历史库", Venue: "新会议", Year: 2025}, {Key: "3", Title: "回溯起点前", Year: 2024},
@@ -197,7 +244,7 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 	if e != nil || report.Totals.Found != 1 || report.Totals.Eligible != 2 || report.Totals.Agreement["status"].Equal != 1 || report.Totals.Reasons["已找到但被当前筛选隐藏"] != 1 {
 		t.Fatal("参照查漏与分类对照", report, e)
 	}
-	_, e = s.PlanHistory(ctx, refs.ID)
+	_, e = s.PlanHistory(ctx, store.DefaultTopic, refs.ID)
 	if e != nil {
 		t.Fatal(e)
 	}

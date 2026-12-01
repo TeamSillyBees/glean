@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestArticleSectionsExcludeLandingPage(t *testing.T) {
@@ -16,6 +17,21 @@ func TestArticleSectionsExcludeLandingPage(t *testing.T) {
 	}
 	if articleText(t.Context(), []byte("<html><body><main>"+text+"</main></body></html>")) != "" {
 		t.Fatal("把落地页当成论文正文")
+	}
+}
+
+func TestArticleStartsAtACompleteSection(t *testing.T) {
+	intro := "<p>İstanbul 的摘要 compares methods for extraction. " + strings.Repeat("研究简介。", 50) + "</p>"
+	body := strings.Repeat("实验方法与结果。", 1800)
+	read := func(content string) string { return articleText(t.Context(), []byte("<article>"+content+"</article>")) }
+	got := read(intro + "<h2>II. Experiments</h2><p>" + body + "</p><h3>Methods</h3><p>" + body + "</p>")
+	if !strings.HasPrefix(got, "II. Experiments 实验") || !utf8.ValidString(got) || utf8.RuneCountInString(got) != 12000 {
+		t.Fatal("应从最早的章节标题截取完整字符")
+	}
+	for _, tail := range []string{"<p>Methods appear in the references.</p>", "<h2>Methods</h2><p>短段</p>", "<h2>References</h2><h3>Methods</h3><p>" + body + "</p>"} {
+		if got := read(intro + tail); !strings.HasPrefix(got, "İstanbul 的摘要") {
+			t.Fatal("摘要里的裸词或文末短段导致正文开头被丢弃")
+		}
 	}
 }
 func TestOpenACLFulltext(t *testing.T) {

@@ -23,7 +23,7 @@ func TestSourcePages(t *testing.T) {
 			`{"message":{"next-cursor":"also-on-last-page","items":[{"DOI":"10.1234/A","title":["A"],"published-print":{"date-parts":[[2025,2]]}}]}}`,
 			"10.1234/a", "", Identifier{"doi", "10.1234/a"}},
 		{"openalex", "issn", "1041-4347", "second", "cursor", "second",
-			`{"meta":{"next_cursor":"next"},"results":[{"id":"https://openalex.org/W123","doi":"https://doi.org/10.1234/A","abstract_inverted_index":{"graph":[1],"A":[0]}}]}`,
+			`{"meta":{"next_cursor":"next"},"results":[{"id":"https://openalex.org/W123","type":"article","publication_date":"2025-07","doi":"https://doi.org/10.1234/A","abstract_inverted_index":{"graph":[1],"A":[0]}}]}`,
 			"W123", "next", Identifier{"doi", "10.1234/a"}},
 		{"semanticscholar", "query", "ontology", "bulk-2", "token", "bulk-2",
 			`{"token":"bulk-3","data":[{"paperId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","externalIds":{"DOI":"10.1234/A","ArXiv":"2501.01234v2"}}]}`,
@@ -32,7 +32,7 @@ func TestSourcePages(t *testing.T) {
 			`{"result":{"status":{"@code":"200"},"hits":{"@first":"1","@total":"3","hit":[{"info":{"key":"conf/esws/A25","year":"2025","title":"A"}}]}}}`,
 			"conf/esws/A25", "2", Identifier{"dblp", "conf/esws/A25"}},
 		{"openreview", "volume", "ICLR.cc/2025/Conference", "100", "offset", "100",
-			`{"notes":[{"id":"note-B","content":{"title":{"value":"A"},"venueid":{"value":"ICLR.cc/2025/Conference"},"venue":{"value":"ICLR 2025 Poster"}}}]}`,
+			`{"notes":[{"id":"note-B","pdate":1735689600000,"content":{"title":{"value":"A"},"venueid":{"value":"ICLR.cc/2025/Conference"},"venue":{"value":"ICLR 2025 Poster"}}}]}`,
 			"note-B", "", Identifier{"openreview", "note-B"}},
 		{"acl", "volume", "2025.findings-acl", "", "", "",
 			`<collection id="2025.findings"><volume id="other"><paper id="1"/></volume><volume id="acl"><meta><year>2025</year><month>July</month></meta><paper id="1"><title>A <fixed-case>KG</fixed-case> paper</title><doi>10.1234/A</doi></paper></volume></collection>`,
@@ -99,7 +99,7 @@ func TestSourcePages(t *testing.T) {
 					t.Error("索引里的正式版被当成了预印本")
 				}
 			case "acl":
-				if r.Title != "A KG paper" || r.Published != "2025-07" || r.Venue != "ACL" || r.Track != "Findings" {
+				if r.Title != "A KG paper" || r.Published != "2025-07" || r.OnlineDate != "2025-07" || r.Venue != "ACL" || r.Track != "Findings" {
 					t.Error("卷信息或带标记的题名解析错误")
 				}
 			case "crossref":
@@ -107,8 +107,12 @@ func TestSourcePages(t *testing.T) {
 					t.Error("出版时间类型或精度改变")
 				}
 			case "openalex":
-				if r.Abstract != "A graph" {
-					t.Error("摘要词序丢失")
+				if r.Abstract != "A graph" || r.OnlineDate != "2025-07" || r.PreprintDate != "" {
+					t.Error("摘要或在线日期解析错误")
+				}
+			case "openreview":
+				if r.OnlineDate != "2025-01-01" {
+					t.Error("录用条目的公开日期解析错误")
 				}
 			}
 		})

@@ -19,6 +19,7 @@ type Work struct {
 	TopicID, PaperID, Lease int64
 	Stage, Mode, TopicName  string
 	Conflict, Target        bool
+	ConflictFields          []string
 	Threshold               float64
 	Schema                  catalog.Schema
 	Fields                  collect.Bibliography
@@ -45,9 +46,9 @@ func (w Worker) claim(ctx context.Context, mode string) (*Work, error) {
       ARRAY(SELECT DISTINCT link FROM source_observations WHERE paper_id=p.id AND link<>''),
       coalesce((SELECT jsonb_object_agg(id_type,id_value) FROM paper_identifiers WHERE paper_id=p.id),'{}'),
       EXISTS(SELECT FROM crawl_hits h JOIN crawl_checkpoints k ON k.id=h.checkpoint_id JOIN source_observations o ON h.observation_id=o.id
-          WHERE k.topic_id=t.id AND o.paper_id=p.id AND k.path_kind IN ('volume','issn')),m.machine
+          WHERE k.topic_id=t.id AND o.paper_id=p.id AND k.path_kind IN ('volume','issn')),m.machine,p.conflict_fields
     FROM claimed c JOIN topics t ON t.id=c.topic_id JOIN papers p ON p.id=c.paper_id JOIN topic_memberships m USING(topic_id,paper_id)`, mode, a.Lease).
-		Scan(&a.TopicID, &a.PaperID, &a.Stage, &a.Mode, &a.TopicName, &a.Conflict, &a.Threshold, &schema, &fields, pq.Array(&a.Links), &ids, &a.Target, &previous)
+		Scan(&a.TopicID, &a.PaperID, &a.Stage, &a.Mode, &a.TopicName, &a.Conflict, &a.Threshold, &schema, &fields, pq.Array(&a.Links), &ids, &a.Target, &previous, pq.Array(&a.ConflictFields))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

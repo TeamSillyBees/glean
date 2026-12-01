@@ -48,6 +48,9 @@ export type Hit = {
   status: string;
   conflict: boolean;
   sources: string[];
+  publication_status: string;
+  paper_type: string;
+  facet_tags: string[];
 };
 export type Result = {
   papers: Hit[];
@@ -100,6 +103,11 @@ export type Detail = {
   abstract: { text?: string; source?: string; url?: string; license?: string };
   has_field_conflict: boolean;
   published?: string;
+  canonical_venue: string;
+  publication_status: string;
+  preprint_date?: string;
+  online_date?: string;
+  print_date?: string;
   observations: Note[];
   related: { id: string; kind: string }[];
   similar?: { id: string }[];
@@ -128,8 +136,23 @@ export type Checkpoint = {
   records: number;
   rejected: number;
   last_error?: string;
+  budget_blocked?: boolean;
+  awaiting_publication?: boolean;
   has_cursor: boolean;
   run_after: string;
+};
+export type CoverageGroup = {
+  source: string;
+  venue: string;
+  path: string;
+  basis: string;
+  completed: number;
+  empty: number;
+  queued: number;
+  running: number;
+  interrupted: number;
+  awaiting_publication: number;
+  periods: { from: string; to: string }[];
 };
 export type Source = {
   source: string;
@@ -169,6 +192,7 @@ export type Report = {
 };
 export const emptyPersonal = (): Personal => ({ papers: [], views: [] });
 export const readings = ["未读", "在读", "已读", "已隐藏"];
+export const topicSlug = new URLSearchParams(location.search).get("topic") || "llm-agent";
 export function localData(): Personal {
   try {
     const v = JSON.parse(localStorage.getItem("glean.personal.v1") || "null");
@@ -184,7 +208,9 @@ export async function api<T>(
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<T> {
-  const response = await fetch("/api/" + path, {
+  const url = new URL("/api/" + path, location.origin);
+  url.searchParams.set("topic", topicSlug);
+  const response = await fetch(url, {
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
     signal,

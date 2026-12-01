@@ -136,6 +136,7 @@ func openreview(ctx context.Context, a *adapter, s Scope, cursor string) (Page, 
 			URL: "https://openreview.net/forum?id=" + url.QueryEscape(note.ID)}
 		if note.PDate > 0 {
 			r.Published = time.UnixMilli(note.PDate).UTC().Format(time.DateOnly)
+			r.OnlineDate = r.Published
 		}
 		r.License = note.License
 		r.Track = note.Content.Venue.Value

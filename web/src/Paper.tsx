@@ -12,6 +12,14 @@ import {
   type Verdict,
 } from "./data";
 import { External } from "./ui";
+const dateLabels = {
+  print_date: "正式见刊",
+  online_date: "在线发表",
+  preprint_date: "预印本公开",
+} as const;
+const fieldLabels: Record<string, string> = {
+  title: "原题", authors: "作者", venue: "载体", track: "分轨", published: "发表日期", ...dateLabels,
+};
 type Props = {
   id: string;
   back: () => void;
@@ -82,13 +90,22 @@ export function Paper({
     card = a?.card?.card,
     reading = personal.papers.find((x) => x.paper === p.id);
   const label = (s?: string) => s || "待核";
+  const dates = (Object.keys(dateLabels) as (keyof typeof dateLabels)[])
+    .filter((field) => p[field])
+    .map((field) => dateLabels[field] + " " + p[field]);
+  if (p.published && ![p.online_date, p.print_date, p.preprint_date].includes(p.published))
+    dates.push("发表日期 " + p.published);
+  const statusInDates = (p.publication_status === "正式见刊" && p.print_date)
+    || (p.publication_status === "在线发表" && p.online_date)
+    || (p.publication_status === "预印本" && p.preprint_date);
   return (
     <main className="reader">
       {backLink}
       <article>
         <div className="meta">
-          {label(p.venue)} · {label(p.track)} · {date(p.published)}
+          {[label(p.canonical_venue || p.venue), p.track, !statusInDates && p.publication_status].filter(Boolean).join(" · ")}
         </div>
+        {dates.length > 0 && <p className="publication-dates">{dates.join(" · ")}</p>}
         <h1
           tabIndex={-1}
           id="paper-heading"
@@ -266,7 +283,7 @@ export function Paper({
             <h2>书目纠错记录</h2>
             {a.corrections.map((x, i) => (
               <p key={i}>
-                {x.field} · {String(x.value)} · {x.reason}
+                {fieldLabels[x.field] || x.field} · {String(x.value)} · {x.reason}
               </p>
             ))}
           </section>
@@ -364,13 +381,7 @@ export function Paper({
                 <label>
                   字段
                   <select name="field">
-                    {[
-                      ["title", "原题"],
-                      ["authors", "作者"],
-                      ["venue", "载体"],
-                      ["published", "发表日期"],
-                      ["track", "分轨"],
-                    ].map(([v, l]) => (
+                    {Object.entries(fieldLabels).map(([v, l]) => (
                       <option key={v} value={v}>
                         {l}
                       </option>

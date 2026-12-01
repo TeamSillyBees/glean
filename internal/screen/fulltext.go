@@ -13,9 +13,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var ErrNoText = errors.New("公开正文不可用")
@@ -94,6 +96,10 @@ func retrieve(ctx context.Context, link string) ([]byte, error) {
 	}
 	return data, nil
 }
+
+var sectionHeading = regexp.MustCompile(`(?im)^[\t ]*(?:(?:[0-9]+(?:\.[0-9]+)*|[IVXLCDM]+)[.)]?[\t ]+)?(?:materials and methods|methodology|methods?|approach|experiments?|experimental setup)[\t ]*[:.]?[\t ]*\r?$`)
+var referencesHeading = regexp.MustCompile(`(?im)^[\t ]*(?:references|bibliography)[\t ]*\r?$`)
+
 func articleText(ctx context.Context, b []byte) string {
 	var out string
 	if bytes.HasPrefix(b, []byte("%PDF-")) {
@@ -128,6 +134,10 @@ func articleText(ctx context.Context, b []byte) string {
 			}
 			switch v := t.(type) {
 			case xml.StartElement:
+				switch v.Name.Local {
+				case "h1", "h2", "h3", "h4", "h5", "h6", "title", "p", "br":
+					text.WriteByte('\n')
+				}
 				if v.Name.Local == "article" {
 					depth++
 				}
@@ -135,6 +145,10 @@ func articleText(ctx context.Context, b []byte) string {
 					_ = dec.Skip()
 				}
 			case xml.EndElement:
+				switch v.Name.Local {
+				case "h1", "h2", "h3", "h4", "h5", "h6", "title", "p":
+					text.WriteByte('\n')
+				}
 				if v.Name.Local == "article" {
 					depth--
 				}
@@ -147,18 +161,20 @@ func articleText(ctx context.Context, b []byte) string {
 		}
 		out = text.String()
 	}
-	out = strings.Join(strings.Fields(out), " ")
-	if len([]rune(out)) < 160 {
-		return ""
+	body := out
+	if refs := referencesHeading.FindStringIndex(body); refs != nil {
+		body = body[:refs[0]]
 	}
-	lower := strings.ToLower(out)
-	for _, word := range []string{"materials and methods", "methodology", "methods", "experiments", "approach"} {
-		if i := strings.Index(lower, word); i >= 0 && i < len(out) {
-			out = out[i:]
-			break
+	if loc := sectionHeading.FindStringIndex(body); loc != nil {
+		section := strings.Join(strings.Fields(body[loc[0]:]), " ")
+		if utf8.RuneCountInString(section) >= 800 {
+			out = section
 		}
 	}
-	runes := []rune(out)
+	runes := []rune(strings.Join(strings.Fields(out), " "))
+	if len(runes) < 160 {
+		return ""
+	}
 	return string(runes[:min(len(runes), 12000)])
 }
 func OpenText(ctx context.Context, w Work) (string, error) {

@@ -1,7 +1,9 @@
 package boot
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"github.com/teamsillybees/glean/internal/catalog"
 	"github.com/teamsillybees/glean/internal/store"
 	"net/http"
@@ -10,6 +12,31 @@ import (
 	"strings"
 	"time"
 )
+
+func requestTopic(r *http.Request, fallback string) string {
+	if slug := r.URL.Query().Get("topic"); slug != "" {
+		return slug
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return store.DefaultTopic
+}
+
+func searchSession(w http.ResponseWriter, r *http.Request, s *store.Store, b *store.SearchRequest) bool {
+	w.Header().Set("Cache-Control", "no-store")
+	u, err := s.CurrentUser(r.Context(), token(r))
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	if err != nil {
+		respond(w, nil, err)
+		return false
+	}
+	b.UserID = u.ID
+	b.Marks = nil
+	return true
+}
 
 func queryFilters(q url.Values) store.Filters {
 	f := store.Filters{Since: q.Get("since"), Q: q.Get("q"), From: q.Get("from"), To: q.Get("to"), Sort: q.Get("sort"), SeenFrom: q.Get("seen_from"), SeenTo: q.Get("seen_to"), Preset: q.Get("preset"), Include: map[string][]string{}, Exclude: map[string][]string{}}
@@ -46,15 +73,15 @@ func workbench(mux *http.ServeMux, s *store.Store) {
 		var schema json.RawMessage
 		var name, from string
 		var threshold float64
-		err := s.DB.QueryRowContext(r.Context(), "SELECT name,backfill_from::text,facet_schema,jev_threshold FROM topics WHERE slug='llm-agent'").Scan(&name, &from, &schema, &threshold)
+		err := s.DB.QueryRowContext(r.Context(), "SELECT name,backfill_from::text,facet_schema,jev_threshold FROM topics WHERE slug=$1", requestTopic(r, "")).Scan(&name, &from, &schema, &threshold)
 		respond(w, map[string]any{"name": name, "from": from, "schema": schema, "threshold": threshold, "statuses": catalog.Statuses, "types": catalog.PaperTypes}, err)
 	})
 	mux.HandleFunc("POST /api/search", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
 		var b store.SearchRequest
-		if !decode(w, r, &b) {
+		if !decode(w, r, &b) || !searchSession(w, r, s, &b) {
 			return
 		}
+		b.Topic = requestTopic(r, b.Topic)
 		v, e := s.Search(r.Context(), b)
 		respond(w, v, e)
 	})
@@ -79,7 +106,7 @@ func workbench(mux *http.ServeMux, s *store.Store) {
 		if !decode(w, r, &b) {
 			return
 		}
-		respond(w, true, s.Decide(r.Context(), id, u.ID, b))
+		respond(w, true, s.Decide(r.Context(), requestTopic(r, ""), id, u.ID, b))
 	}))
 	mux.HandleFunc("POST /api/papers/{id}/correction", access(s, "maintainer", func(w http.ResponseWriter, r *http.Request, u store.User) {
 		id, ok := pathID(w, r)
@@ -98,7 +125,7 @@ func workbench(mux *http.ServeMux, s *store.Store) {
 			return
 		}
 		res, e := s.DB.ExecContext(r.Context(), `UPDATE screening_jobs j SET stage='L1',status='queued',available_at=now(),last_error='',claim=NULL,text_failures=0 FROM topic_memberships m
-        WHERE m.paper_id=$1 AND (m.topic_id,m.paper_id)=(j.topic_id,j.paper_id) AND NOT m.manual`, id)
+        WHERE m.paper_id=$1 AND m.topic_id=(SELECT id FROM topics WHERE slug=$2) AND (m.topic_id,m.paper_id)=(j.topic_id,j.paper_id) AND NOT m.manual`, id, requestTopic(r, ""))
 		if e == nil {
 			if n, _ := res.RowsAffected(); n == 0 {
 				http.Error(w, "这篇论文已有人工结论或不在主题中", 409)
@@ -125,7 +152,8 @@ func workbench(mux *http.ServeMux, s *store.Store) {
 			return
 		}
 		raw, _ := json.Marshal(b.Schema)
-		_, err := s.DB.ExecContext(r.Context(), "UPDATE topics SET facet_schema=$1,jev_threshold=$2,backfill_from=$3 WHERE slug='llm-agent'", string(raw), b.Threshold, b.From)
+		var id int64
+		err := s.DB.QueryRowContext(r.Context(), "UPDATE topics SET facet_schema=$1,jev_threshold=$2,backfill_from=$3 WHERE slug=$4 RETURNING id", string(raw), b.Threshold, b.From, requestTopic(r, "")).Scan(&id)
 		respond(w, true, err)
 	}))
 }

@@ -145,9 +145,6 @@ func distinctReferences(items []Reference) ([]Reference, error) {
 		r := &items[i]
 		identity(r)
 		roots[i] = i
-		if r.Title == "" && len(r.IDs) == 0 {
-			return nil, ErrInput
-		}
 		if r.Key == "" {
 			r.Key = strconv.Itoa(i + 1)
 		}
@@ -157,13 +154,18 @@ func distinctReferences(items []Reference) ([]Reference, error) {
 		keys[r.Key] = true
 		names := make([]string, 0, len(r.IDs)+1)
 		for k, v := range r.IDs {
-			names = append(names, k+":"+v)
+			if k != "issn" {
+				names = append(names, k+":"+v)
+			}
+		}
+		if len(names) == 0 && r.Title == "" {
+			return nil, ErrInput
 		}
 		if len(names) == 0 && r.Link != "" {
 			names = append(names, "url:"+r.Link+" title:"+r.Title)
 		}
 		if len(names) == 0 {
-			names = append(names, fmt.Sprintf("citation:%q/%d/%q/%q", r.Title, r.Year, r.Venue, r.Reason))
+			names = append(names, fmt.Sprintf("citation:%q/%d/%q/%q/%q", r.Title, r.Year, r.Venue, r.IDs["issn"], r.Reason))
 		}
 		for _, n := range names {
 			if previous, ok := owner[n]; ok {
@@ -185,6 +187,9 @@ func distinctReferences(items []Reference) ([]Reference, error) {
 		target := &items[root]
 		for k, v := range r.IDs {
 			if old := target.IDs[k]; old != "" && old != v {
+				if k == "issn" {
+					continue
+				}
 				return nil, ErrInput
 			}
 			target.IDs[k] = v
@@ -214,7 +219,7 @@ func distinctReferences(items []Reference) ([]Reference, error) {
 	}
 	return out, nil
 }
-func (s *Store) LoadReferences(ctx context.Context, name, origin string, items []Reference) (RefSet, error) {
+func (s *Store) LoadReferences(ctx context.Context, topic, name, origin string, items []Reference) (RefSet, error) {
 	var set RefSet
 	if strings.TrimSpace(name) == "" || len(name) > 256 || len(items) == 0 || len(items) > 20000 {
 		return set, ErrInput
@@ -225,9 +230,9 @@ func (s *Store) LoadReferences(ctx context.Context, name, origin string, items [
 	}
 	defer tx.Rollback()
 	set = RefSet{ID: s.IDs.Generate().Int64(), Name: name, Origin: origin}
-	err = tx.QueryRowContext(ctx, `INSERT INTO reference_sets(id,topic_id,name,origin) VALUES($1,1,$2,$3) ON CONFLICT DO NOTHING RETURNING id`, set.ID, name, origin).Scan(&set.ID)
+	err = tx.QueryRowContext(ctx, `INSERT INTO reference_sets(id,topic_id,name,origin) SELECT $1,id,$2,$3 FROM topics WHERE slug=$4 ON CONFLICT DO NOTHING RETURNING id`, set.ID, name, origin, topic).Scan(&set.ID)
 	if errors.Is(err, sql.ErrNoRows) && origin == "8ddb861" {
-		err = tx.QueryRowContext(ctx, `SELECT s.id,count(i.item_key) FROM reference_sets s JOIN reference_items i ON i.set_id=s.id WHERE s.topic_id=1 AND s.name=$1 AND s.origin=$2 GROUP BY s.id`, name, origin).Scan(&set.ID, &set.Items)
+		err = tx.QueryRowContext(ctx, `SELECT s.id,count(i.item_key) FROM reference_sets s JOIN reference_items i ON i.set_id=s.id JOIN topics t ON t.id=s.topic_id WHERE t.slug=$3 AND s.name=$1 AND s.origin=$2 GROUP BY s.id`, name, origin, topic).Scan(&set.ID, &set.Items)
 		if err != nil {
 			return set, err
 		}
@@ -262,15 +267,15 @@ func (s *Store) LoadReferences(ctx context.Context, name, origin string, items [
 	}
 	return set, tx.Commit()
 }
-func (s *Store) LoadHistorical(ctx context.Context) (RefSet, error) {
+func (s *Store) LoadHistorical(ctx context.Context, topic string) (RefSet, error) {
 	rs, err := Historical(ctx)
 	if err != nil {
 		return RefSet{}, err
 	}
-	return s.LoadReferences(ctx, historicalName, "8ddb861", rs)
+	return s.LoadReferences(ctx, topic, historicalName, "8ddb861", rs)
 }
-func (s *Store) Sets(ctx context.Context) ([]RefSet, error) {
-	rows, err := s.DB.QueryContext(ctx, "SELECT s.id,s.name,s.origin,count(i.item_key) FROM reference_sets s LEFT JOIN reference_items i ON i.set_id=s.id GROUP BY s.id ORDER BY s.id DESC")
+func (s *Store) Sets(ctx context.Context, topic string) ([]RefSet, error) {
+	rows, err := s.DB.QueryContext(ctx, "SELECT s.id,s.name,s.origin,count(i.item_key) FROM reference_sets s JOIN topics t ON t.id=s.topic_id LEFT JOIN reference_items i ON i.set_id=s.id WHERE t.slug=$1 GROUP BY s.id ORDER BY s.id DESC", topic)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +290,7 @@ func (s *Store) Sets(ctx context.Context) ([]RefSet, error) {
 	}
 	return out, rows.Err()
 }
-func (s *Store) PlanHistory(ctx context.Context, setID int64) (int, error) {
+func (s *Store) PlanHistory(ctx context.Context, slug string, setID int64) (int, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -293,7 +298,7 @@ func (s *Store) PlanHistory(ctx context.Context, setID int64) (int, error) {
 	defer tx.Rollback()
 	var topic int64
 	var start string
-	if err = tx.QueryRowContext(ctx, `SELECT t.id,t.backfill_from::text FROM reference_sets r JOIN topics t ON t.id=r.topic_id WHERE r.id=$1`, setID).Scan(&topic, &start); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT t.id,t.backfill_from::text FROM reference_sets r JOIN topics t ON t.id=r.topic_id WHERE r.id=$1 AND t.slug=$2`, setID, slug).Scan(&topic, &start); err != nil {
 		return 0, err
 	}
 	yes, err := s.enqueue(ctx, tx, topic, sql.NullInt64{}, collect.Scope{Source: "history", Kind: "reference", Selector: strconv.FormatInt(setID, 10), Mode: "backfill", Basis: "edition", From: start, To: start, TopicSince: start}, "")
@@ -335,6 +340,7 @@ func (s *Store) HistoryPage(ctx context.Context, j *Job) (collect.Page, error) {
 		if err = json.Unmarshal(ids, &m); err != nil {
 			return page, err
 		}
+		delete(m, "issn")
 		for typ, v := range m {
 			r.IDs = append(r.IDs, collect.Identifier{Type: typ, Value: v})
 		}

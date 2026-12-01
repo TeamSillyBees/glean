@@ -35,8 +35,11 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 	var once, restart, importHistory bool
 	var before int64
 	switch cmd {
+	case "plan", "papers", "status", "show", "reference", "pause", "resume":
+		flags.StringVar(&plan.Topic, "topic", store.DefaultTopic, "主题 slug")
+	}
+	switch cmd {
 	case "plan":
-		flags.StringVar(&plan.Topic, "topic", "llm-agent", "主题 slug")
 		flags.StringVar(&plan.Mode, "mode", "backfill", "backfill 或 incremental")
 		flags.StringVar(&plan.From, "from", "", "起始日期，默认按模式选择")
 		flags.StringVar(&plan.To, "to", "", "截止日期，默认今天（UTC）")
@@ -50,7 +53,6 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		flags.BoolVar(&once, "once", false, "仅推进一个判读步骤")
 		flags.StringVar(&workerMode, "mode", "", "可指定 backfill 或 incremental")
 	case "status", "papers":
-		flags.StringVar(&plan.Topic, "topic", "llm-agent", "主题 slug")
 		flags.IntVar(&limit, "limit", 50, "返回条数，最多 200")
 		flags.Int64Var(&before, "before", 0, "接上次列表末条 ID 翻页")
 	case "resume":
@@ -150,13 +152,13 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 			err = w.Run(ctx, workerMode, concurrency)
 		}
 	case "pause", "resume":
-		err = s.Change(ctx, id, cmd, restart)
+		err = s.Change(ctx, plan.Topic, id, cmd, restart)
 		if err == nil {
 			fmt.Fprintln(out, "任务状态已更新")
 		}
 	case "status":
 		var data []store.Checkpoint
-		data, err = s.Checkpoints(ctx, plan.Topic, before, limit)
+		data, err = s.Checkpoints(ctx, plan.Topic, before, limit, false)
 		if err == nil {
 			return enc.Encode(data)
 		}
@@ -168,15 +170,15 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		}
 	case "show":
 		var data store.Detail
-		data, err = s.Detail(ctx, id)
+		data, err = s.Detail(ctx, plan.Topic, id)
 		if err == nil {
 			return enc.Encode(data)
 		}
 	case "reference":
 		var rs store.RefSet
-		rs, err = s.LoadHistorical(ctx)
+		rs, err = s.LoadHistorical(ctx, plan.Topic)
 		if err == nil && importHistory {
-			_, err = s.PlanHistory(ctx, rs.ID)
+			_, err = s.PlanHistory(ctx, plan.Topic, rs.ID)
 		}
 		if err == nil {
 			return enc.Encode(rs)

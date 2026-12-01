@@ -4,12 +4,14 @@ import {
   QueryClient,
   QueryClientProvider,
   useInfiniteQuery,
+  useQuery,
 } from "@tanstack/react-query";
 import {
   api,
   date,
   emptyPersonal,
   localData,
+  topicSlug,
   type Filter,
   type Topic,
   type User,
@@ -20,7 +22,7 @@ import {
 } from "./data";
 import { Filters } from "./Filters";
 import { Paper } from "./Paper";
-import { Coverage, References } from "./Maintenance";
+import { Coverage, CoverageSummary, References } from "./Maintenance";
 import { Login, Modal } from "./ui";
 import "./style.css";
 
@@ -35,21 +37,45 @@ const sortNames: Record<string, string> = {
 };
 function App() {
   const [lastVisit] = useState(
-    () => localStorage.getItem("glean.lastVisit.llm-agent") || "",
+    () => localStorage.getItem("glean.lastVisit." + topicSlug) || "",
   );
   useEffect(() => {
-    localStorage.setItem("glean.lastVisit.llm-agent", new Date().toISOString());
+    localStorage.setItem("glean.lastVisit." + topicSlug, new Date().toISOString());
   }, []);
   const [topic, setTopic] = useState<Topic | null>(null),
-    [venues, setVenues] = useState<string[]>([]),
-    [user, setUser] = useState<User | null>(null);
+    [venues, setVenues] = useState<string[]>([]);
+  const session = useQuery({
+    queryKey: ["session"],
+    queryFn: ({ signal }) => api<User | null>("session", undefined, signal),
+    staleTime: Infinity,
+  });
+  const user = session.data ?? null;
+  const setUser = (u: User | null) => queryClient.setQueryData(["session"], u);
   const [guest, setGuest] = useState(localData),
     [account, setAccount] = useState<Personal>(emptyPersonal),
     [merge, setMerge] = useState(false),
     [login, setLogin] = useState(false);
   const [route, navigate] = useState(location.hash),
-    [filter, change] = useState<Filter>({ sort: "published" }),
-    [queryText, setQueryText] = useState(filter.q);
+    [filter, setFilter] = useState<Filter>({ sort: "published" }),
+    [queryText, setQueryText] = useState(filter.q),
+    [history, setHistory] = useState<Filter[]>([]);
+  const typing = useRef(false);
+  const resultCount = useRef<HTMLDivElement>(null);
+  function change(next: Filter, editingQuery = false) {
+    if (JSON.stringify(next) === JSON.stringify(filter)) return;
+    if (!(editingQuery && typing.current)) setHistory((past) => [...past.slice(-19), filter]);
+    typing.current = editingQuery;
+    setFilter(next);
+  }
+  function undoFilter() {
+    const previous = history.at(-1);
+    if (!previous) return;
+    typing.current = false;
+    setHistory(history.slice(0, -1));
+    setFilter(previous);
+    setQueryText(previous.q);
+    resultCount.current?.focus();
+  }
   const [notice, msg] = useState(""),
     [topicError, setTopicError] = useState(""),
     [saveView, saveDialog] = useState(false),
@@ -59,7 +85,8 @@ function App() {
     place = useRef({ y: 0, anchor: "", route: "" });
   const personal = user ? account : guest;
   const paper = route.startsWith("#paper/") ? route.slice(7) : "",
-    coverage = route === "#coverage",
+    interrupted = route === "#coverage/interrupted",
+    coverage = route === "#coverage" || interrupted,
     refs = route === "#references",
     home = !paper && !coverage && !refs;
   useEffect(() => {
@@ -67,13 +94,15 @@ function App() {
     return () => clearTimeout(timer);
   }, [filter.q]);
   const criteria = { ...filter, q: queryText };
+  const guestMarks = user ? undefined : guest.papers;
   const search = useInfiniteQuery({
-    queryKey: ["papers", user?.id || "", criteria, personal.papers],
+    queryKey: ["papers", topicSlug, user?.id || "", criteria, guestMarks],
+    enabled: session.isSuccess,
     initialPageParam: "",
     queryFn: ({ pageParam, signal }) =>
       api<Result>(
         "search",
-        { filters: criteria, marks: personal.papers, cursor: pageParam },
+        { filters: criteria, marks: guestMarks, cursor: pageParam },
         signal,
       ),
     getNextPageParam: (last) => last.next || undefined,
@@ -96,9 +125,6 @@ function App() {
   }
   useEffect(() => {
     refreshTopic();
-    api<User | null>("session")
-      .then(setUser)
-      .catch((e) => msg(e.message));
   }, []);
   useEffect(() => {
     owner.current = user?.id || "";
@@ -148,6 +174,9 @@ function App() {
     if (user) {
       const id = user.id;
       await api("personal", part);
+      if (part.papers.length) {
+        void queryClient.invalidateQueries({ queryKey: ["papers", topicSlug, id] });
+      }
       const p = await api<Personal>("personal");
       if (owner.current === id) setAccount(p);
     } else {
@@ -318,7 +347,7 @@ function App() {
                       change(v.filters);
                       setQueryText(v.filters.q);
                       void queryClient.invalidateQueries({
-                        queryKey: ["papers", user?.id || "", v.filters],
+                        queryKey: ["papers", topicSlug, user?.id || "", v.filters],
                       });
                     }
                   }}
@@ -330,6 +359,7 @@ function App() {
                 </select>
               </div>
             </div>
+            {home && <CoverageSummary />}
             <div className="workgrid">
               <aside className="desktop">
                 <div className="sectionhead">
@@ -371,7 +401,8 @@ function App() {
                     aria-label="检索论文"
                     placeholder="检索题名、作者、关键词或标识符"
                     value={filter.q || ""}
-                    onChange={(e) => change({ ...filter, q: e.target.value })}
+                    onChange={(e) => change({ ...filter, q: e.target.value }, true)}
+                    onBlur={() => { typing.current = false; }}
                   />
                   <select
                     aria-label="列表范围"
@@ -413,12 +444,14 @@ function App() {
                     ))}
                   </div>
                 )}
-                <div className="count" aria-live="polite">
-                  {loading
+                <div className="count" aria-live="polite" ref={resultCount} tabIndex={-1}>
+                  {session.isError ? "无法读取登录状态" : loading
                     ? "正在检索…"
                     : result.total.toLocaleString() + " 篇论文"}
                 </div>
-                {search.error ? (
+                {session.isError ? (
+                  <p role="alert">{session.error.message} <button onClick={() => void session.refetch()}>重新读取</button></p>
+                ) : search.error ? (
                   <p role="alert">
                     {search.error.message}{" "}
                     <button onClick={() => void search.refetch()}>重试</button>
@@ -431,6 +464,7 @@ function App() {
                         ? "可以移除筛选条件，或更换检索词。"
                         : "可在采集覆盖中查看已安排的范围与进度。"}
                     </p>
+                    {history.length > 0 && <button className="primary" onClick={undoFilter}>退回上一步</button>}
                     <button
                       onClick={() =>
                         change({ sort: "published", preset: "all" })
@@ -473,6 +507,15 @@ function App() {
                       <span>{p.status}</span> · {p.sources.join(" / ")}
                       {p.conflict ? " · 跨源信息待核" : ""}
                     </div>
+                    <div className="classification">
+                      {p.publication_status !== "待核" && <span>{p.publication_status}</span>}
+                      {p.paper_type !== "待核" && <span>{p.paper_type}</span>}
+                      {topic.schema.dimensions.map((d) => {
+                        const prefix = d.key + ":";
+                        const values = p.facet_tags.filter((v) => v.startsWith(prefix)).map((v) => v.slice(prefix.length));
+                        return values.length > 0 && <span key={d.key}>{d.label} · {values.join("、")}</span>;
+                      })}
+                    </div>
                   </article>
                 ))}
                 {search.hasNextPage && (
@@ -502,11 +545,11 @@ function App() {
             />
           )}
           {coverage && (
-            <Coverage user={user} topic={topic} reconfigure={refreshTopic} />
+            <Coverage key={route} user={user} topic={topic} reconfigure={refreshTopic} interrupted={interrupted} />
           )}
           {refs &&
             (user?.role === "maintainer" ? (
-              <References filters={filter} marks={personal.papers} />
+              <References filters={filter} />
             ) : (
               <main className="wide">
                 <h1>参照书目查漏</h1>

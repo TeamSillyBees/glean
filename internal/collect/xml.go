@@ -119,7 +119,7 @@ func acl(ctx context.Context, a *adapter, s Scope, cursor string) (Page, error) 
 			}
 			key := s.Selector + "." + item.ID
 			r := Record{Key: key, URL: "https://aclanthology.org/" + key + "/", Bibliography: Bibliography{Title: string(item.Title),
-				Venue: aclVenue(parts[1], parts[2]), Track: parts[2], Published: published, Abstract: string(item.Abstract)}}
+				Venue: aclVenue(parts[1], parts[2]), Track: parts[2], Published: published, OnlineDate: published, Abstract: string(item.Abstract)}}
 			for _, author := range item.Authors {
 				if name := strings.TrimSpace(author.First + " " + author.Last); name != "" {
 					r.Authors = append(r.Authors, name)

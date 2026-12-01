@@ -150,6 +150,26 @@ func TestUnpublishedVolumeRemainsRunnable(t *testing.T) {
 	}
 	countSQL(t, s.DB, "SELECT count(*) FROM jobs WHERE status='queued' AND run_after>now()+interval '23 hours'", 1)
 	countSQL(t, s.DB, "SELECT count(*) FROM source_slots WHERE source='acl' AND available_at<now()+interval '1 minute'", 1)
+	all, err := s.Checkpoints(ctx, store.DefaultTopic, 0, 10, false)
+	if err != nil || len(all) != 1 || !all[0].AwaitingPublication {
+		t.Fatal("任务明细应显示待发布复查", all, err)
+	}
+	gaps, err := s.Checkpoints(ctx, store.DefaultTopic, 0, 10, true)
+	if err != nil || len(gaps) != 0 {
+		t.Fatal("待发布卷被列为中断", gaps, err)
+	}
+	groups, err := s.Coverage(ctx, store.DefaultTopic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pending, interrupted int
+	for _, group := range groups {
+		pending += group.AwaitingPublication
+		interrupted += group.Interrupted
+	}
+	if pending != 1 || interrupted != 0 {
+		t.Fatalf("来源覆盖应有一卷待发布，得到待发布 %d、中断 %d", pending, interrupted)
+	}
 	var id int64
 	if e := s.DB.QueryRow("SELECT id FROM jobs").Scan(&id); e != nil {
 		t.Fatal(e)
@@ -162,6 +182,7 @@ func TestUnpublishedVolumeRemainsRunnable(t *testing.T) {
 		t.Fatal(e)
 	}
 	countSQL(t, s.DB, "SELECT count(*) FROM jobs WHERE status='done'", 1)
+	countSQL(t, s.DB, "SELECT count(*) FROM jobs WHERE awaiting_publication", 0)
 }
 
 type pendingVolume struct{}

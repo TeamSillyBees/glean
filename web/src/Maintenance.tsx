@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   api,
   type Checkpoint,
@@ -6,38 +7,96 @@ import {
   type Topic,
   type User,
   type Filter,
-  type Reading,
+  type CoverageGroup,
+  topicSlug,
   type RefSet,
   type Report,
 } from "./data";
 
 const status: Record<string, string> = {
-  queued: "待采或重试",
+  queued: "排队中",
   running: "正在采集",
   paused: "已暂停",
   failed: "中断待补",
   done: "已完成",
 };
+function retrying(r: Checkpoint) {
+  return r.status === "queued" && Boolean(r.last_error) && !r.budget_blocked && !r.awaiting_publication;
+}
+function checkpointStatus(r: Checkpoint) {
+  if (r.awaiting_publication) return "待发布复查";
+  if (retrying(r)) return "中断退避（待补）";
+  if (r.budget_blocked) return "等待额度";
+  if (r.status === "done" && r.records === 0) return "已查完（无命中）";
+  return status[r.status];
+}
+export function CoverageSummary() {
+  const coverage = useQuery({
+    queryKey: ["coverage", topicSlug],
+    queryFn: ({ signal }) => api<CoverageGroup[]>("coverage", undefined, signal),
+    refetchInterval: 60000,
+  });
+  const groups = coverage.data || [];
+  const interrupted = groups.reduce((n, g) => n + g.interrupted, 0);
+  const completed = groups.reduce((n, g) => n + g.completed, 0);
+  const paths: Record<string, string> = { query: "宽口检索", oai: "预印本更新", doi: "DOI 补查", volume: "会议卷", issn: "期刊 ISSN" };
+  const basis: Record<string, string> = { published: "发表日期", updated: "更新日期", edition: "会议年份" };
+  return (
+    <section className="coverage-summary" aria-label="采集覆盖进度">
+      <details>
+        <summary>采集覆盖 <small>{coverage.isPending ? "正在读取…" : coverage.isError ? "读取失败" : `已完成 ${completed} 项任务`}</small></summary>
+        {coverage.isError && <p role="alert">{coverage.error.message} <button onClick={() => void coverage.refetch()}>重试</button></p>}
+        {coverage.isSuccess && !groups.length && <p>此主题尚未启用采集来源。</p>}
+        {groups.map((g) => {
+          const counts = [
+            g.completed && `完成 ${g.completed} 项（无命中 ${g.empty}）`,
+            g.queued && `排队 ${g.queued}`,
+            g.running && `采集中 ${g.running}`,
+            g.awaiting_publication && `待发布复查 ${g.awaiting_publication}`,
+            g.interrupted && `中断待补 ${g.interrupted}`,
+          ].filter(Boolean);
+          return (
+            <div className="coverage-group" key={[g.source, g.venue, g.path, g.basis].join("/")}>
+              <div>
+                <strong>{g.venue || paths[g.path]}</strong> <small>{g.source} · {basis[g.basis]}</small>
+                {g.periods.length > 0 && <p>已查时段 {g.periods.map((p) => p.from + " 至 " + p.to).join("、")}</p>}
+              </div>
+              <div>{counts.length ? counts.join(" · ") : "尚未安排"}</div>
+            </div>
+          );
+        })}
+      </details>
+      {interrupted > 0 && <a href="#coverage/interrupted">查看 {interrupted} 项中断待补任务</a>}
+    </section>
+  );
+}
 export function Coverage({
   user,
   topic,
   reconfigure,
+  interrupted,
 }: {
   user: User | null;
   topic: Topic;
   reconfigure: () => void;
+  interrupted: boolean;
 }) {
   const [rows, setRows] = useState<Checkpoint[]>([]),
     [sources, setSources] = useState<Source[]>([]),
     [msg, setMsg] = useState(""),
     [rev, reload] = useState(0),
+    [loading, setLoading] = useState(true),
+    [loadError, setLoadError] = useState(""),
     [busy, busySet] = useState(false),
     [more, setMore] = useState(false);
   const admin = user?.role === "maintainer";
+  const checkpointPath = "checkpoints?limit=50&interrupted=" + interrupted;
   useEffect(() => {
     const c = new AbortController();
+    setLoading(true);
+    setLoadError("");
     Promise.all([
-      api<Checkpoint[]>("checkpoints?limit=50", undefined, c.signal),
+      api<Checkpoint[]>(checkpointPath, undefined, c.signal),
       api<Source[]>("sources", undefined, c.signal),
     ])
       .then(([r, s]) => {
@@ -46,10 +105,11 @@ export function Coverage({
         setSources(s);
       })
       .catch((e) => {
-        if (!c.signal.aborted) setMsg(e.message);
-      });
+        if (!c.signal.aborted) setLoadError(e.message);
+      })
+      .finally(() => { if (!c.signal.aborted) setLoading(false); });
     return () => c.abort();
-  }, [rev]);
+  }, [rev, checkpointPath]);
   async function act(fn: () => Promise<unknown>, message: string) {
     busySet(true);
     try {
@@ -125,14 +185,19 @@ export function Coverage({
       <section className="panel">
         <div className="sectionhead">
           <h2>卷期与时段</h2>
-          <button onClick={() => reload((i) => i + 1)}>刷新进度</button>
+          <div className="actions">
+            <a href={interrupted ? "#coverage" : "#coverage/interrupted"}>{interrupted ? "查看全部任务" : "仅看中断待补"}</a>
+            <button onClick={() => reload((i) => i + 1)}>刷新进度</button>
+          </div>
         </div>
-        {!rows.length && <p>当前没有已安排的采集任务。</p>}
+        {loading && <p role="status">正在读取采集进度…</p>}
+        {loadError && <p role="alert">{loadError}</p>}
+        {!loading && !rows.length && !loadError && <p>{interrupted ? "当前没有中断待补的任务。" : "当前没有已安排的采集任务。"}</p>}
         {rows.map((r) => (
           <div className="job" key={r.id}>
             <div>
               <strong>{r.venue || r.source}</strong>{" "}
-              <span className="state">{status[r.status]}</span>
+              <span className="state">{checkpointStatus(r)}</span>
               <p>
                 {r.source} · {r.selector}
               </p>
@@ -141,13 +206,18 @@ export function Coverage({
                 已存 {r.pages} 页，返回 {r.records} 条
                 {r.rejected ? "，异常 " + r.rejected + " 条" : ""}
               </small>
-              {r.last_error && (
+              {r.awaiting_publication ? (
+                <p>下次复查 {new Date(r.run_after).toLocaleString()}</p>
+              ) : r.last_error && (
                 <p className="notice">
                   {r.last_error}{" "}
                   {r.status === "queued"
                     ? "下次可重试 " + new Date(r.run_after).toLocaleString()
                     : ""}
                 </p>
+              )}
+              {r.status === "queued" && !r.last_error && !r.awaiting_publication && Date.parse(r.run_after) > Date.now() && (
+                <small>最早可采时间 {new Date(r.run_after).toLocaleString()}</small>
               )}
             </div>
             {admin && (
@@ -165,14 +235,14 @@ export function Coverage({
                     暂停
                   </button>
                 )}
-                {["paused", "failed"].includes(r.status) && (
+                {(["paused", "failed"].includes(r.status) || retrying(r)) && (
                   <>
                     <button
                       disabled={busy}
                       onClick={() =>
                         act(
                           () => api("jobs/" + r.id + "/resume", {}),
-                          "已续跑，等待 worker 领取",
+                          "已恢复排队，将在来源允许时从断点继续",
                         )
                       }
                     >
@@ -203,7 +273,7 @@ export function Coverage({
             onClick={async () => {
               try {
                 const v = await api<Checkpoint[]>(
-                  "checkpoints?limit=50&before=" + rows.at(-1)?.id,
+                  checkpointPath + "&before=" + rows.at(-1)?.id,
                 );
                 setRows([...rows, ...v]);
                 setMore(v.length === 50);
@@ -391,10 +461,8 @@ function parseRefs(text: string) {
 }
 export function References({
   filters,
-  marks,
 }: {
   filters: Filter;
-  marks: Reading[];
 }) {
   const [sets, setSets] = useState<RefSet[]>([]),
     [id, setID] = useState(""),
@@ -430,7 +498,7 @@ export function References({
     save: boolean,
   ) {
     const r = await api<Report>("references/" + target + "/report", {
-      search: { filters, marks },
+      search: { filters },
       reason: why,
       offset: start,
       save,
@@ -446,7 +514,7 @@ export function References({
       const c = new AbortController();
       api<Report>(
         "references/" + id + "/report",
-        { search: { filters, marks } },
+        { search: { filters } },
         c.signal,
       )
         .then((r) => {
@@ -464,7 +532,7 @@ export function References({
         c.abort();
       };
     }
-  }, [id, filters, marks]);
+  }, [id, filters]);
   const rate = (n: number, d: number) =>
     d ? ((100 * n) / d).toFixed(2) + "%" : "暂无可比项";
   return (
