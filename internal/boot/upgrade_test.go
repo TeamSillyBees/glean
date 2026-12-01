@@ -50,6 +50,8 @@ func TestArchivedReferenceSetAndDenominator(t *testing.T) {
 	if e != nil || set.Items != 4059 {
 		t.Fatal("历史集行数", set.Items, e)
 	}
+	countSQL(t, s.DB, `SELECT count(*) FROM reference_items WHERE expected->'topic_status' ? '已核相关或参考'
+		AND expected->'publication_eligibility' ? '符合'`, 1204)
 	r, e := s.Compare(t.Context(), set.ID, store.Comparison{})
 	if e != nil || r.Totals.Eligible != 4055 || r.Totals.Found != 0 || r.Totals.Reasons["范围外"] != 4 {
 		t.Fatal("默认起点分母错误", r.Totals, e)

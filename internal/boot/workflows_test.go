@@ -12,8 +12,10 @@ import (
 	"github.com/teamsillybees/glean/internal/screen"
 	"github.com/teamsillybees/glean/internal/store"
 	"github.com/teamsillybees/glean/internal/worker"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -232,17 +234,36 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 		t.Fatal("把其他主题的走查计入本主题找回", otherReport.Totals, err)
 	}
 	refs, e := s.LoadReferences(ctx, store.DefaultTopic, "独立参照", "测试", []store.Reference{
-		{Key: "1", IDs: map[string]string{"doi": "10.1234/relevant"}, Expected: map[string][]string{"status": {"正式纳入"}, "task": {"知识抽取"}}, Year: 2025},
+		{Key: "1", IDs: map[string]string{"doi": "10.1234/relevant"}, Year: 2025, Expected: map[string][]string{
+			"topic_status": {"已核相关或参考"}, "eligibility": {"符合"}, "task": {"知识抽取"},
+			"dir": {"作用方向待核"}, "llm_role": {"核心算法"}, "medical": {"待核"},
+		}},
 		{Key: "duplicate", IDs: map[string]string{"doi": "10.1234/RELEVANT"}, Year: 2025},
 		{Key: "2", Title: "仅历史库", Venue: "新会议", Year: 2025}, {Key: "3", Title: "回溯起点前", Year: 2024},
+		{Key: "outside", IDs: map[string]string{"doi": "10.1234/outside"}, Year: 2025, Expected: map[string][]string{
+			"topic_status": {"范围外／方法对照"}, "dir": {"非知识工程／其他应用"}, "task": {"非知识工程任务"}, "llm_role": {"无实质使用"}, "medical": {"否"},
+		}},
+		{Key: "text", IDs: map[string]string{"doi": "10.1234/text"}, Year: 2025, Expected: map[string][]string{
+			"topic_status": {"已核相关或参考"}, "publication_eligibility": {"符合"}, "dir": {"LLM → 知识构建与治理"}, "task": {"本体工程"},
+		}},
 	})
-	if e != nil || refs.Items != 3 {
+	if e != nil || refs.Items != 5 {
 		t.Fatal("参照去重", refs, e)
 	}
 	comp := store.Comparison{Search: store.SearchRequest{Filters: store.Filters{Q: "no such title"}}, Save: true}
 	report, e := s.Compare(ctx, refs.ID, comp)
-	if e != nil || report.Totals.Found != 1 || report.Totals.Eligible != 2 || report.Totals.Agreement["status"].Equal != 1 || report.Totals.Reasons["已找到但被当前筛选隐藏"] != 1 {
+	wantAgreement := map[string]store.Agreement{
+		"status": {Equal: 3, Compared: 3}, "dir": {Equal: 1, Compared: 1}, "task": {Equal: 1, Compared: 2},
+	}
+	if e != nil || report.Totals.Found != 3 || report.Totals.Eligible != 4 || !maps.Equal(report.Totals.Agreement, wantAgreement) || report.Totals.Reasons["已找到但被当前筛选隐藏"] != 3 {
 		t.Fatal("参照查漏与分类对照", report, e)
+	}
+	var differing store.Report
+	if err := json.Unmarshal(request("POST", fmt.Sprintf("/api/references/%d/report", refs.ID), store.Comparison{Reason: "分类分歧"}, admin, 200), &differing); err != nil {
+		t.Fatal(err)
+	}
+	if differing.Matching != 1 || len(differing.Items) != 1 || differing.Items[0].Key != "text" || !slices.Equal(differing.Items[0].Differences, []string{"task"}) {
+		t.Fatal("逐篇分歧应只列出技术任务不同的论文", differing.Items)
 	}
 	_, e = s.PlanHistory(ctx, store.DefaultTopic, refs.ID)
 	if e != nil {
@@ -253,7 +274,7 @@ func TestScreenBrowseAndCompare(t *testing.T) {
 		t.Fatal("历史导入", e)
 	}
 	report, e = s.Compare(ctx, refs.ID, comp)
-	if e != nil || report.Totals.Found != 1 || report.Previous == nil {
+	if e != nil || report.Totals.Found != 3 || report.Previous == nil {
 		t.Fatal("历史导入计入了独立采集", report, e)
 	}
 }

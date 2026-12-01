@@ -6,10 +6,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"github.com/lib/pq"
-	"github.com/teamsillybees/glean/internal/catalog"
 	"slices"
 	"strings"
+
+	"github.com/lib/pq"
+	"github.com/teamsillybees/glean/internal/catalog"
 )
 
 type Agreement struct {
@@ -56,7 +57,11 @@ func acceptable(e map[string][]string) []string {
 	if !slices.Contains(e["topic_status"], "已核相关或参考") {
 		return nil
 	}
-	for _, v := range e["publication_eligibility"] {
+	eligibility := e[publicationEligibilityKey]
+	if len(eligibility) == 0 {
+		eligibility = e["eligibility"] // Stored by earlier historical imports.
+	}
+	for _, v := range eligibility {
 		switch v {
 		case "特殊分轨":
 			return []string{"特殊分轨"}
@@ -68,6 +73,37 @@ func acceptable(e map[string][]string) []string {
 	}
 	return nil
 }
+
+func (x *ComparedItem) compareVerdict(v catalog.Verdict, dimensions []catalog.Dimension, agreement map[string]Agreement) {
+	x.Actual = v.Status
+	record := func(key string, equal bool) {
+		a := agreement[key]
+		a.Compared++
+		if equal {
+			a.Equal++
+		} else {
+			x.Differences = append(x.Differences, key)
+		}
+		agreement[key] = a
+	}
+	if statuses := acceptable(x.Expected); len(statuses) > 0 {
+		record("status", slices.Contains(statuses, v.Status))
+	}
+	if v.Status == "明确非主题" {
+		return
+	}
+	for _, d := range dimensions {
+		want, got := x.Expected[d.Key], v.Facets[d.Key]
+		if len(want) == 0 || len(got) == 0 || slices.Contains(want, d.Pending) || slices.Contains(got, d.Pending) {
+			continue
+		}
+		a, b := slices.Clone(want), slices.Clone(got)
+		slices.Sort(a)
+		slices.Sort(b)
+		record(d.Key, slices.Equal(a, b))
+	}
+}
+
 func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report, error) {
 	rep := Report{Items: []ComparedItem{}, Totals: Totals{Reasons: map[string]int{}, Agreement: map[string]Agreement{}}}
 	if c.Offset < 0 {
@@ -80,9 +116,14 @@ func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report,
 	defer tx.Rollback()
 	var since, until int
 	var topicID int64
+	var rawSchema []byte
 	search := c.Search
-	if err = tx.QueryRowContext(ctx, `SELECT t.id,t.slug,extract(year from t.backfill_from)::int,extract(year from current_date)::int
-       FROM reference_sets s JOIN topics t ON t.id=s.topic_id WHERE s.id=$1 AND ($2='' OR t.slug=$2)`, setID, search.Topic).Scan(&topicID, &search.Topic, &since, &until); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT t.id,t.slug,t.facet_schema,extract(year from t.backfill_from)::int,extract(year from current_date)::int
+       FROM reference_sets s JOIN topics t ON t.id=s.topic_id WHERE s.id=$1 AND ($2='' OR t.slug=$2)`, setID, search.Topic).Scan(&topicID, &search.Topic, &rawSchema, &since, &until); err != nil {
+		return rep, err
+	}
+	var schema catalog.Schema
+	if err = json.Unmarshal(rawSchema, &schema); err != nil {
 		return rep, err
 	}
 	base, q, err := filterSQL(search, "")
@@ -183,28 +224,7 @@ func (s *Store) Compare(ctx context.Context, setID int64, c Comparison) (Report,
 				return rep, err
 			}
 			if v.Status != "" && stage == "done" {
-				x.Actual = v.Status
-				compare := func(k string, eq bool) {
-					a := rep.Totals.Agreement[k]
-					a.Compared++
-					if eq {
-						a.Equal++
-					} else {
-						x.Differences = append(x.Differences, k)
-					}
-					rep.Totals.Agreement[k] = a
-				}
-				if statuses := acceptable(x.Expected); len(statuses) > 0 {
-					compare("status", slices.Contains(statuses, v.Status))
-				}
-				for k, vs := range v.Facets {
-					if want := x.Expected[k]; len(want) > 0 {
-						a, b := slices.Clone(want), slices.Clone(vs)
-						slices.Sort(a)
-						slices.Sort(b)
-						compare(k, slices.Equal(a, b))
-					}
-				}
+				x.compareVerdict(v, schema.Dimensions, rep.Totals.Agreement)
 			}
 		case len(ids) > 1 || titleMatch:
 			x.Reason = "标识归并差异"

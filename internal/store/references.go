@@ -9,13 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/teamsillybees/glean/internal/collect"
 	"net/url"
 	"os/exec"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/teamsillybees/glean/internal/collect"
 )
 
 type Reference struct {
@@ -36,6 +37,7 @@ type RefSet struct {
 }
 
 const historicalName = "LLM / Agent 历史书目 · 8ddb861"
+const publicationEligibilityKey = "publication_eligibility"
 
 var ErrBaseline = errors.New("无法读取提交 8ddb861 的五个 llm-agent 分片")
 
@@ -111,9 +113,13 @@ func Historical(ctx context.Context) ([]Reference, error) {
 				gz.Close()
 				return nil, ErrBaseline
 			}
-			e := map[string][]string{}
-			for old, key := range map[string]string{"relation_direction": "dir", "technical_tasks": "task", "medical_flag": "medical", "llm_role": "llm_role", "topic_status": "topic_status", "publication_eligibility": "eligibility"} {
-				e[key] = v.Dimensions[old]
+			e := map[string][]string{
+				"dir":                     v.Dimensions["relation_direction"],
+				"task":                    v.Dimensions["technical_tasks"],
+				"medical":                 v.Dimensions["medical_flag"],
+				"llm_role":                v.Dimensions["llm_role"],
+				"topic_status":            v.Dimensions["topic_status"],
+				publicationEligibilityKey: v.Dimensions[publicationEligibilityKey],
 			}
 			out = append(out, Reference{Key: v.OriginalID, Title: v.Title, Venue: v.Venue, Link: v.URL, Year: v.Year, IDs: map[string]string{"doi": v.DOI, "arxiv": v.ArxivID}, Expected: e, Reason: "历史强模型书目"})
 		}
